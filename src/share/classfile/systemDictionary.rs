@@ -99,17 +99,15 @@ pub struct SystemDictionary;
 
 impl SystemDictionary {
     pub fn is_subclass_of<'a>(sub: &InstanceKlass<'a>, super_name: &[u8]) -> bool {
-        if sub.class.name == super_name {
-            return true;
-        }
-        let mut current = sub.super_klass();
-        while let Some(k) = current {
-            if k.class.name == super_name {
-                return true;
-            }
-            current = k.super_klass();
-        }
-        false
+        Self::findSuperclass(sub, super_name).is_some()
+    }
+
+    pub(crate) fn findSuperclass<'a, 'b>(
+        sub: &'b InstanceKlass<'a>,
+        name: &[u8],
+    ) -> Option<&'b InstanceKlass<'a>> {
+        std::iter::successors(Some(sub), |klass| klass.super_klass.as_deref())
+            .find(|klass| klass.class.name == name)
     }
 
     pub fn implements_interface<'a>(klass: &InstanceKlass<'a>, interface_name: &[u8]) -> bool {

@@ -226,8 +226,16 @@ impl Compile {
                 eprintln!("  blk{} rpo={} entry=N{}: {}", bi, b.rpo, b.entry, ops.join(" "));
             }
         }
+        let parameterTypes: std::collections::HashMap<_, _> = options
+            .params
+            .iter()
+            .map(|param| (param.local_slot, param.kind.valueType()))
+            .collect();
+        let valueTypes = self.gvn.valueTypes(|slot| {
+            parameterTypes.get(&slot).copied().unwrap_or(super::node::Type::Any)
+        });
         let alloc = RegisterAllocator::new(&self.gvn, &schedule)
-            .allocate(method.param_slots)
+            .allocateWithTypes(method.param_slots, valueTypes)
             .map_err(BackendError::InvalidGraph)?;
         let buf = super::codegen::default_buffer()?;
         compile_schedule(&buf, &self.gvn, &schedule, &alloc, options)
@@ -1557,6 +1565,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn e2e_floating_point_comparisons() {
+        for (left, right, ordered) in [
+            (0.5, 1.0, Some(-1)),
+            (1.0, 0.5, Some(1)),
+            (-0.0, 0.0, Some(0)),
+            (f64::NAN, 1.0, None),
+            (1.0, f64::NAN, None),
+        ] {
+            for (codes, slots, params, descriptor, args) in [
+                (
+                    [&[0x22, 0x23, 0x95, 0xac], &[0x22, 0x23, 0x96, 0xac]],
+                    2,
+                    [fparam(0), fparam(1)],
+                    b"(FF)I",
+                    [Value::Float(left as f32), Value::Float(right as f32)],
+                ),
+                (
+                    [&[0x26, 0x28, 0x97, 0xac], &[0x26, 0x28, 0x98, 0xac]],
+                    4,
+                    [dparam(0), dparam(2)],
+                    b"(DD)I",
+                    [Value::Double(left), Value::Double(right)],
+                ),
+            ] {
+                for (code, nan) in codes.into_iter().zip([-1, 1]) {
+                    match run_c2(code, slots, params.to_vec(), descriptor, &args) {
+                        Some(CompiledResult::Value(Some(Value::Int(value)))) => {
+                            assert_eq!(value, ordered.unwrap_or(nan));
+                        }
+                        other => panic!("unexpected result: {other:?}"),
+                    }
+                }
+            }
+        }
+    }
+
     // -----------------------------------------------------------------
     // Heap-operation e2e tests: real ClassLoader + registered klasses,
     // so field/array/cast stubs resolve against live objects exactly
@@ -1640,10 +1685,15 @@ mod tests {
     #[test]
     fn e2e_getfield_putfield() {
         // aload_0 ; bipush 42 ; putfield #1 ; aload_0 ; getfield #1 ; ireturn
-        // -> (LT;)I  stores then reloads field x through real stubs.
         let loader = test_loader();
-        let klass = register_klass(&loader, b"T", &[(b"x", b"I", 0)]);
-        let object = InstanceOop::new(klass).unwrap();
+        let owner = register_klass(&loader, b"TFieldOwner", &[(b"x", b"I", 0)]);
+        let mut child = owner.class.clone();
+        child.name = b"TFieldChild";
+        child.superName = Some(owner.class.name);
+        let klass = Arc::new(InstanceKlass::new(child, Some(owner), Vec::new()).unwrap());
+        let hiddenSlot = klass.instanceField(b"x", b"I").unwrap();
+        let mut object = InstanceOop::new(klass).unwrap();
+        object.fields[hiddenSlot] = Value::Int(7);
         let handle = loader.alloc_object(object);
 
         let code: &[u8] = &[
@@ -1654,13 +1704,13 @@ mod tests {
             0xb4, 0x00, 0x01, // 7: getfield #1
             0xac, // 10: ireturn
         ];
-        let s = sites(&[(1, "T", "x", "I")]);
+        let s = sites(&[(1, "TFieldOwner", "x", "I")]);
         let ctx = BuilderContext::with_sites(&s);
         let result = run_c2_ctx(
             code,
             1,
             ref_param(),
-            b"(LT;)I",
+            b"(LTFieldOwner;)I",
             &[Value::Object(handle)],
             &ctx,
         )
@@ -1669,6 +1719,7 @@ mod tests {
             CompiledResult::Value(Some(Value::Int(v))) => assert_eq!(v, 42),
             other => panic!("unexpected result: {:?}", other),
         }
+        assert_eq!(loader.borrow_objects()[handle].fields[hiddenSlot], Value::Int(7));
     }
 
     #[test]

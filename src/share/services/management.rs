@@ -175,6 +175,15 @@ pub struct Management {
     runtime_mxbean: RuntimeMXBean,
     class_loading_mxbean: ClassLoadingMXBean,
     memory_pools: Mutex<Vec<MemoryPool>>,
+    /// Monotonic GC collection index (1-based, like HotSpot GCStatInfo::gc_index).
+    gc_index: AtomicU64,
+    /// (index, start_ms, end_ms) of the most recent completed collection.
+    last_gc: Mutex<Option<(u64, i64, i64)>>,
+    /// Sum of all collection durations in milliseconds (JMM_GC_TIME equivalent).
+    gc_time_ms: AtomicU64,
+    /// GC MXBean object handles with GC notifications enabled
+    /// (jmm_SetGCNotificationEnabled equivalent).
+    gc_notifications: Mutex<std::collections::HashSet<usize>>,
 }
 
 static GLOBAL_MANAGEMENT: OnceLock<Management> = OnceLock::new();
@@ -232,7 +241,65 @@ impl Management {
             runtime_mxbean: RuntimeMXBean::new(),
             class_loading_mxbean: ClassLoadingMXBean::new(),
             memory_pools: Mutex::new(initial_pools),
+            gc_index: AtomicU64::new(0),
+            last_gc: Mutex::new(None),
+            gc_time_ms: AtomicU64::new(0),
+            gc_notifications: Mutex::new(std::collections::HashSet::new()),
         }
+    }
+
+    /// Enables/disables GC notifications for a GarbageCollectorMXBean
+    /// (keyed by its object handle, like the HotSpot GCTracer request).
+    pub fn set_gc_notification_enabled(&self, bean_handle: usize, enabled: bool) {
+        let mut set = self.gc_notifications.lock().unwrap();
+        if enabled {
+            set.insert(bean_handle);
+        } else {
+            set.remove(&bean_handle);
+        }
+    }
+
+    /// Whether GC notifications are enabled for the given bean handle.
+    pub fn gc_notification_enabled(&self, bean_handle: usize) -> bool {
+        self.gc_notifications.lock().unwrap().contains(&bean_handle)
+    }
+
+    /// Records a completed GC (called from `Universe::collect_heap`).
+    /// `elapsed` is the wall-clock duration of the collection.
+    pub fn record_gc(&self, elapsed: std::time::Duration) {
+        let index = self.gc_index.fetch_add(1, Ordering::Relaxed) + 1;
+        self.gc_time_ms
+            .fetch_add(elapsed.as_millis() as u64, Ordering::Relaxed);
+        let end_ms = Self::now_ms();
+        let start_ms = end_ms - elapsed.as_millis() as i64;
+        *self.last_gc.lock().unwrap() = Some((index, start_ms, end_ms));
+    }
+
+    /// Total number of completed collections (JMM_GC_COUNT equivalent).
+    pub fn gc_count(&self) -> u64 {
+        self.gc_index.load(Ordering::Relaxed)
+    }
+
+    /// Total GC time in milliseconds (JMM_GC_TIME equivalent).
+    pub fn gc_time_ms(&self) -> u64 {
+        self.gc_time_ms.load(Ordering::Relaxed)
+    }
+
+    /// (index, start_ms, end_ms) of the last completed GC, if any.
+    pub fn last_gc_stat(&self) -> Option<(u64, i64, i64)> {
+        *self.last_gc.lock().unwrap()
+    }
+
+    /// All registered memory pools in order (heap and non-heap).
+    pub fn memory_pools(&self) -> Vec<MemoryPool> {
+        self.memory_pools.lock().unwrap().clone()
+    }
+
+    fn now_ms() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0)
     }
 
     pub fn global() -> &'static Management {
@@ -251,6 +318,17 @@ impl Management {
 
     pub fn total_heap_memory_usage(&self) -> MemoryUsage {
         self.totalMemoryUsage(true)
+    }
+
+    /// Heap memory pools in registration order (Eden/Survivor/Tenured for G1-like layouts).
+    pub fn heap_pools(&self) -> Vec<MemoryPool> {
+        self.memory_pools
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.is_heap)
+            .cloned()
+            .collect()
     }
 
     pub(crate) fn totalMemoryUsage(&self, heap: bool) -> MemoryUsage {

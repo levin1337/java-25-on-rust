@@ -187,27 +187,18 @@ type NativeProfileMap = HashMap<String, (u64, u128)>;
 
 static NATIVE_TIMES: OnceLock<Mutex<NativeProfileMap>> = OnceLock::new();
 
-fn profile_enabled() -> bool {
+pub(crate) fn profile_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("JVM25_PROFILE_NATIVE").is_some())
 }
 
 struct NativeProfileGuard {
-    active: bool,
     label: String,
     start: std::time::Instant,
 }
 
-fn profile_enter(owner: &[u8], name: &[u8], descriptor: &[u8]) -> NativeProfileGuard {
-    if !profile_enabled() {
-        return NativeProfileGuard {
-            active: false,
-            label: String::new(),
-            start: std::time::Instant::now(),
-        };
-    }
-    NativeProfileGuard {
-        active: true,
+fn profile_enter(owner: &[u8], name: &[u8], descriptor: &[u8]) -> Option<NativeProfileGuard> {
+    profile_enabled().then(|| NativeProfileGuard {
         label: format!(
             "{}.{}{}",
             String::from_utf8_lossy(owner),
@@ -215,14 +206,11 @@ fn profile_enter(owner: &[u8], name: &[u8], descriptor: &[u8]) -> NativeProfileG
             String::from_utf8_lossy(descriptor)
         ),
         start: std::time::Instant::now(),
-    }
+    })
 }
 
 impl Drop for NativeProfileGuard {
     fn drop(&mut self) {
-        if !self.active {
-            return;
-        }
         let map = NATIVE_TIMES.get_or_init(|| Mutex::new(HashMap::new()));
         if let Ok(mut map) = map.lock() {
             let entry = map.entry(std::mem::take(&mut self.label)).or_default();
@@ -521,6 +509,32 @@ fn invokeInstanceInner<'a>(
             super::selectorNatives::invoke(loader, name, descriptor, arguments)?
         {
             return Ok(Some(result));
+        }
+    }
+
+    if super::sunManagementNatives::is_desktop_init_ids(owner, name) {
+        return Ok(Some(Some(Value::Null)));
+    }
+
+    if super::awtWinNatives::is_owner(owner) {
+        if let Some(result) = super::awtWinNatives::dispatcher(
+            loader, owner, name, descriptor, arguments, output, depth,
+        )? {
+            return Ok(Some(Some(result)));
+        }
+    }
+
+    if let Some(result) = super::java2dNatives::dispatch(
+        owner, name, descriptor, arguments, loader, output,
+    )? {
+        return Ok(Some(Some(result)));
+    }
+
+    if super::sunManagementNatives::is_owner(owner) {
+        if let Some(result) = super::sunManagementNatives::dispatcher(
+            loader, owner, name, descriptor, arguments, output, depth,
+        )? {
+            return Ok(Some(Some(result)));
         }
     }
 
@@ -1644,6 +1658,32 @@ fn invokeStaticInner<'a>(
             output,
         )? {
             return Ok(Some(result));
+        }
+    }
+
+    if super::sunManagementNatives::is_desktop_init_ids(owner, name) {
+        return Ok(Some(Some(Value::Null)));
+    }
+
+    if super::awtWinNatives::is_owner(owner) {
+        if let Some(result) = super::awtWinNatives::dispatcher(
+            loader, owner, name, descriptor, arguments, output, depth,
+        )? {
+            return Ok(Some(Some(result)));
+        }
+    }
+
+    if let Some(result) = super::java2dNatives::dispatch(
+        owner, name, descriptor, arguments, loader, output,
+    )? {
+        return Ok(Some(Some(result)));
+    }
+
+    if super::sunManagementNatives::is_owner(owner) {
+        if let Some(result) = super::sunManagementNatives::dispatcher(
+            loader, owner, name, descriptor, arguments, output, depth,
+        )? {
+            return Ok(Some(Some(result)));
         }
     }
 
@@ -2781,6 +2821,24 @@ fn invokeStaticInner<'a>(
         }
         _ if owner == b"sun/nio/fs/WindowsNativeDispatcher" => {
             match super::nioFileNatives::dispatcher(loader, name, descriptor, arguments)? {
+                Some(_value) if descriptor.ends_with(b")V") => Some(None),
+                Some(value) => Some(Some(value)),
+                None => return Ok(None),
+            }
+        }
+        _ if owner == b"sun/util/locale/provider/HostLocaleProviderAdapterImpl" => {
+            match super::localeProviderNatives::dispatcher(loader, name, descriptor, arguments)? {
+                Some(_value) if descriptor.ends_with(b")V") => Some(None),
+                Some(value) => Some(Some(value)),
+                None => return Ok(None),
+            }
+        }
+        _ if owner == b"jdk/internal/foreign/abi/fallback/LibFallback"
+            || owner == b"jdk/internal/foreign/abi/NativeEntryPoint"
+            || owner == b"jdk/internal/foreign/abi/UpcallLinker"
+            || owner == b"jdk/internal/foreign/abi/UpcallStubs" =>
+        {
+            match super::ffiNatives::dispatcher(loader, name, descriptor, arguments)? {
                 Some(_value) if descriptor.ends_with(b")V") => Some(None),
                 Some(value) => Some(Some(value)),
                 None => return Ok(None),

@@ -160,6 +160,7 @@ impl NativeLibraries {
                 return Ok(loaded.handle);
             }
         }
+        let loadStarted = super::nativeLookup::profile_enabled().then(std::time::Instant::now);
         #[cfg(windows)]
         let library: Library = {
             use libloading::os::windows::{
@@ -177,6 +178,9 @@ impl NativeLibraries {
         };
         #[cfg(not(windows))]
         let library = unsafe { Library::new(&path) }.map_err(Error::other)?;
+        if let Some(started) = loadStarted {
+            eprintln!("[dll-load] {:?} {}", started.elapsed(), path.display());
+        }
 
         // Resolve JNI lifecycle exports before registering the library.
         let on_load = unsafe {
@@ -203,10 +207,13 @@ impl NativeLibraries {
         // whose JNI_OnLoad expects HotSpot internals we do not reproduce.
         if let Some(on_load) = on_load {
             if std::env::var_os("JVM25_SKIP_JNI_ONLOAD").is_none() {
-                eprintln!("[jniload] {}", path.display());
+                let jniStarted = loadStarted.map(|_| std::time::Instant::now());
                 let vm = crate::share::prims::jniInvocation::JavaVm::global();
                 let _env = unsafe { &*vm }.ensure_attached();
                 let result = unsafe { on_load(vm, std::ptr::null_mut()) };
+                if let Some(started) = jniStarted {
+                    eprintln!("[jni-on-load] {:?} {}", started.elapsed(), path.display());
+                }
                 // JNI_VERSION_1_2 (0x00010002) is the minimum accepted by HotSpot.
                 if result < 0x00010002 {
                     return Err(Error::new(

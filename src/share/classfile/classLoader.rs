@@ -17,7 +17,7 @@ use crate::share::runtime::synchronizer::Synchronizer;
 use crate::{classfile::ClassFile, share::oops::instanceKlass::InstanceKlass};
 use crate::share::runtime::shareCell::{Share, ShareMut, ShareRef};
 use crate::share::runtime::syncBump::SyncBump;
-use parking_lot::ReentrantMutex;
+use parking_lot::{Mutex, ReentrantMutex};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs::{self, File},
@@ -255,6 +255,7 @@ pub struct ClassLoader<'a> {
     free_obj_arrays: Share<Vec<usize>>,
     allocations_since_gc: AtomicUsize,
     pub(crate) gc_extra_roots: Share<Vec<Value<'a>>>,
+    pub(crate) jitFrameRoots: Mutex<HashMap<usize, Vec<Value<'a>>>>,
     /// Head of the VM pending-reference list (JVMS/JDK `Reference` discovery
     /// list). GC links cleared references through their `discovered` field;
     /// `Reference.getAndClearReferencePendingList` consumes the head.
@@ -623,6 +624,7 @@ impl<'a> ClassLoader<'a> {
             free_obj_arrays: Share::new(Vec::new()),
             allocations_since_gc: AtomicUsize::new(0),
             gc_extra_roots: Share::new(Vec::new()),
+            jitFrameRoots: Mutex::new(HashMap::new()),
             reference_pending: Share::new(None),
             synchronizer: Share::new(Synchronizer::new()),
             class_loader_object: Share::new(None),
@@ -722,6 +724,7 @@ impl<'a> ClassLoader<'a> {
             free_obj_arrays: Share::new(Vec::new()),
             allocations_since_gc: AtomicUsize::new(0),
             gc_extra_roots: Share::new(Vec::new()),
+            jitFrameRoots: Mutex::new(HashMap::new()),
             reference_pending: Share::new(None),
             synchronizer: Share::new(Synchronizer::new()),
             class_loader_object: Share::new(None),

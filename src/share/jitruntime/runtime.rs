@@ -180,6 +180,11 @@ pub fn decode_ref(raw: u64) -> Value<'static> {
     }
 }
 
+pub(super) fn frameRoot(raw: u64) -> Option<Value<'static>> {
+    (raw & REF_HANDLE_MASK != 0 && raw >> 48 <= REF_TAG_PRIMITIVE_ARRAY)
+        .then(|| decode_ref(raw))
+}
+
 /// Whether `raw` encodes a non-null reference word.
 pub fn ref_is_null(raw: u64) -> bool {
     raw == 0
@@ -523,7 +528,8 @@ fn try_invoke_inner<'a>(
     set_frame_qwords(stubs::frame_qwords_for(addr));
     let prev_nmethod = current_nmethod();
     set_current_nmethod(addr);
-    if std::env::var_os("JVM25_JIT_ARGS").is_some() {
+    static traceArgs: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *traceArgs.get_or_init(|| std::env::var_os("JVM25_JIT_ARGS").is_some()) {
         eprintln!(
             "[jit-args] {} regs={:016x},{:016x},{:016x},{:016x} nstack={}",
             String::from_utf8_lossy(descriptor),
@@ -606,27 +612,7 @@ pub fn invoke_osr<'a>(
     // same conservative tagged-word check `frame_roots` uses and pin
     // the decoded values for the duration of the call.
     let _roots = crate::share::runtime::threading::jvm_loader().and_then(|loader| {
-        let mut roots = Vec::new();
-        for &raw in &buf {
-            if raw == 0 {
-                continue;
-            }
-            let tag = raw >> 48;
-            let slot = raw & REF_HANDLE_MASK;
-            if slot == 0 {
-                continue;
-            }
-            let handle = (slot - 1) as usize;
-            let in_bounds = match tag {
-                0 => handle < loader.borrow_objects().len(),
-                REF_TAG_OBJECT_ARRAY => handle < loader.obj_arrays.borrow().len(),
-                REF_TAG_PRIMITIVE_ARRAY => handle < loader.arrays.borrow().len(),
-                _ => false,
-            };
-            if in_bounds {
-                roots.push(decode_ref(raw));
-            }
-        }
+        let roots = buf.iter().copied().filter_map(frameRoot).collect();
         stubs::register_frame_roots(&loader, roots)
     });
     let (raw, xmm_raw) = unsafe { invoke_raw(&call_args) };

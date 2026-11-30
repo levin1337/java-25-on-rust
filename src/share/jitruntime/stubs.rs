@@ -34,18 +34,11 @@
  * root set for the duration of the call.
  */
 
-use super::runtime::{
-    self, REF_HANDLE_MASK, REF_TAG_OBJECT_ARRAY, REF_TAG_PRIMITIVE_ARRAY,
-    decode_ref, encode_ref,
-};
+use super::runtime::{self, decode_ref, encode_ref};
 use crate::share::c1::asm::codeBuffer::CodeBuffer;
 use crate::share::c1::c1_LIR::{RuntimeStub, StubSite};
-<<<<<<< HEAD
-use crate::share::classfile::classLoader::{CallSiteKey, ClassLoader};
-=======
 use crate::share::classfile::classFileParser::Constant;
-use crate::share::classfile::classLoader::ClassLoader;
->>>>>>> 47a5aa0745674e6be15c2937f3493aa56b1bca78
+use crate::share::classfile::classLoader::{CallSiteKey, ClassLoader};
 use crate::share::classfile::systemDictionary::SystemDictionary;
 use crate::share::interpreter::bytecodeInterpreter::{self, Value};
 use crate::share::interpreter::linkResolver::LinkResolver;
@@ -224,12 +217,12 @@ pub fn publish_executable(code: &[u8], reserve: usize) -> Option<usize> {
 // ---------------------------------------------------------------------------
 
 /// RAII guard that publishes the JIT frame's reference-capable slots
-/// to `ClassLoader::gc_extra_roots` for the duration of a runtime
+/// to `ClassLoader::jitFrameRoots` for the duration of a runtime
 /// stub call.  The compiled frame has no live-PC map, so every
 /// 8-byte slot below `rbp` (locals, operand stack, temps and frame
 /// padding) is scanned conservatively: any word that decodes as a
-/// valid tagged reference inside the current arena bounds is treated
-/// as a root.  False positives only retain objects longer; they can
+/// valid tagged reference is submitted for validation by GC. False
+/// positives only retain objects longer; they can
 /// never free a live one.
 /// Public wrapper so `runtime::invoke_osr` can pin marshal-buffer
 /// references for the duration of an OSR-compiled call.
@@ -242,8 +235,7 @@ pub fn register_frame_roots(
 
 pub struct FrameRoots {
     loader: Arc<ClassLoader<'static>>,
-    start: usize,
-    values: Vec<Value<'static>>,
+    key: usize,
 }
 
 impl FrameRoots {
@@ -251,33 +243,24 @@ impl FrameRoots {
         if values.is_empty() {
             return None;
         }
-        let mut roots = loader.gc_extra_roots.borrow_mut();
-        let start = roots.len();
-        roots.extend_from_slice(&values);
-        Some(Self { loader: Arc::clone(loader), start, values })
+        let key = values.as_ptr() as usize;
+        loader.jitFrameRoots.lock().insert(key, values);
+        Some(Self {
+            loader: Arc::clone(loader),
+            key,
+        })
     }
 }
 
 impl Drop for FrameRoots {
     fn drop(&mut self) {
-        let mut roots = self.loader.gc_extra_roots.borrow_mut();
-        let expected = self.start + self.values.len();
-        if roots.len() == expected
-            && roots[self.start..] == self.values[..]
-        {
-            roots.truncate(self.start);
-            return;
-        }
-        for value in self.values.iter().rev() {
-            if let Some(pos) = roots.iter().rposition(|root| root == value) {
-                roots.remove(pos);
-            }
-        }
+        let values = self.loader.jitFrameRoots.lock().remove(&self.key);
+        drop(values);
     }
 }
 
 /// Scans `frame_qwords` slots below the JIT `rbp` (`frame`) and pushes
-/// every well-formed tagged reference onto `gc_extra_roots`.  Returns
+/// every well-formed tagged reference onto `jitFrameRoots`. Returns
 /// `None` when there is nothing to protect (no loader, empty frame or
 /// no candidate roots) so callers can use `let _roots = ...` cheaply.
 fn frame_roots(loader: &Arc<ClassLoader<'static>>, frame: u64) -> Option<FrameRoots> {
@@ -285,32 +268,13 @@ fn frame_roots(loader: &Arc<ClassLoader<'static>>, frame: u64) -> Option<FrameRo
     if frame == 0 || qwords == 0 {
         return None;
     }
-    let objects = loader.borrow_objects().len();
-    let arrays = loader.arrays.borrow().len();
-    let obj_arrays = loader.obj_arrays.borrow().len();
-    let mut roots = Vec::new();
-    for i in 0..qwords {
-        let addr = frame.wrapping_sub(8 + (i as u64) * 8);
-        let raw = unsafe { (addr as *const u64).read_unaligned() };
-        if raw == 0 {
-            continue;
-        }
-        let tag = raw >> 48;
-        let slot = raw & REF_HANDLE_MASK;
-        if slot == 0 {
-            continue;
-        }
-        let handle = (slot - 1) as usize;
-        let in_bounds = match tag {
-            0 => handle < objects,
-            REF_TAG_OBJECT_ARRAY => handle < obj_arrays,
-            REF_TAG_PRIMITIVE_ARRAY => handle < arrays,
-            _ => false,
-        };
-        if in_bounds {
-            roots.push(decode_ref(raw));
-        }
-    }
+    let roots = (0..qwords)
+        .filter_map(|i| {
+            let addr = frame.wrapping_sub(8 + (i as u64) * 8);
+            let raw = unsafe { (addr as *const u64).read_unaligned() };
+            runtime::frameRoot(raw)
+        })
+        .collect();
     FrameRoots::register(loader, roots)
 }
 
@@ -638,110 +602,55 @@ unsafe extern "C" fn h_monitor_exit(obj: u64, _b: u64, _c: u64, _d: u64, frame: 
 /// NPE on null, ICCE on non-object receivers, subclass check against
 /// the field owner, then slot resolution and narrowed store.
 unsafe extern "C" fn h_get_field(obj: u64, site_ptr: u64, _c: u64, _d: u64, frame: u64) -> u64 {
-    let Some(loader) = threading::jvm_loader() else {
-        runtime::set_pending_deopt();
-        return 0;
-    };
-    let _roots = frame_roots(&loader, frame);
-    if obj == 0 {
-        return throw_java(b"java/lang/NullPointerException", None);
-    }
-    let handle = match decode_ref(obj) {
-        Value::Object(handle) => handle,
-        _ => {
-            return throw_java(
-                b"java/lang/IncompatibleClassChangeError",
-                Some("Expected object field receiver"),
-            );
-        }
-    };
-    let Some((owner, name, descriptor)) = site_slices(site_ptr) else {
-        return deopt();
-    };
-    let index = {
-        let mut objects = loader.borrow_objects_mut();
-        let Some(object) = objects.get_mut(handle) else {
-            return deopt();
-        };
-        if !SystemDictionary::is_subclass_of(&object.klass, owner) {
-            drop(objects);
-            return throw_java(
-                b"java/lang/IncompatibleClassChangeError",
-                Some("Field receiver class mismatch"),
-            );
-        }
-        let Ok(owner_klass) = loader.load(owner) else {
-            return deopt();
-        };
-        let Ok(index) = owner_klass.instanceField(name, descriptor) else {
-            return deopt();
-        };
-        if index >= object.fields.len() {
-            return deopt();
-        }
-        index
-    };
-    let value = loader.borrow_objects()[handle].fields[index];
-    match heap_value_to_raw(&loader, &value) {
-        Some(raw) => raw,
-        None => deopt(),
-    }
+    instanceFieldAccess(obj, site_ptr, None, frame)
 }
 
 unsafe extern "C" fn h_put_field(obj: u64, site_ptr: u64, value: u64, _d: u64, frame: u64) -> u64 {
-    let Some(loader) = threading::jvm_loader() else {
-        runtime::set_pending_deopt();
+    instanceFieldAccess(obj, site_ptr, Some(value), frame)
+}
+
+fn instanceFieldAccess(obj: u64, sitePtr: u64, stored: Option<u64>, frame: u64) -> u64 {
+    let Some(loader) = loader_or_deopt() else {
         return 0;
     };
     let _roots = frame_roots(&loader, frame);
     if obj == 0 {
         return throw_java(b"java/lang/NullPointerException", None);
     }
-    let handle = match decode_ref(obj) {
-        Value::Object(handle) => handle,
-        _ => {
-            return throw_java(
-                b"java/lang/IncompatibleClassChangeError",
-                Some("Expected object field receiver"),
-            );
-        }
+    let Value::Object(handle) = decode_ref(obj) else {
+        return throw_java(
+            b"java/lang/IncompatibleClassChangeError",
+            Some("Expected object field receiver"),
+        );
     };
-    let Some((owner, name, descriptor)) = site_slices(site_ptr) else {
+    let Some((owner, name, descriptor)) = site_slices(sitePtr) else {
         return deopt();
     };
-    let index = {
+    let value = {
         let mut objects = loader.borrow_objects_mut();
         let Some(object) = objects.get_mut(handle) else {
             return deopt();
         };
-        if !SystemDictionary::is_subclass_of(&object.klass, owner) {
+        let Some(ownerKlass) = SystemDictionary::findSuperclass(&object.klass, owner) else {
             drop(objects);
             return throw_java(
                 b"java/lang/IncompatibleClassChangeError",
                 Some("Field receiver class mismatch"),
             );
-        }
-        let Ok(owner_klass) = loader.load(owner) else {
+        };
+        let Ok(index) = ownerKlass.instanceField(name, descriptor) else {
             return deopt();
         };
-        let Ok(index) = owner_klass.instanceField(name, descriptor) else {
+        let Some(field) = object.fields.get_mut(index) else {
             return deopt();
         };
-        if index >= object.fields.len() {
-            return deopt();
+        if let Some(raw) = stored {
+            *field = raw_to_field_value(raw, descriptor);
+            return 0;
         }
-        index
+        *field
     };
-    let stored = raw_to_field_value(value, descriptor);
-    let mut objects = loader.borrow_objects_mut();
-    let Some(object) = objects.get_mut(handle) else {
-        return deopt();
-    };
-    if index >= object.fields.len() {
-        return deopt();
-    }
-    object.fields[index] = stored;
-    0
+    heap_value_to_raw(&loader, &value).unwrap_or_else(deopt)
 }
 
 /// Shared resolution for `getstatic`/`putstatic`: arg0 is the
@@ -1345,12 +1254,7 @@ unsafe extern "C" fn h_float_rem(a: u64, b: u64, kind: u64, _d: u64, _frame: u64
         sharedRuntime::frem(f32::from_bits(a as u32), f32::from_bits(b as u32)).to_bits() as u64
     } else {
         sharedRuntime::drem(f64::from_bits(a), f64::from_bits(b)).to_bits()
-<<<<<<< HEAD
     }
-=======
-    };
-    bits
->>>>>>> 47a5aa0745674e6be15c2937f3493aa56b1bca78
 }
 
 /// `f2i`/`f2l`/`d2i`/`d2l`: arg0 carries the source bit pattern, arg2

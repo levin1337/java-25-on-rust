@@ -40,6 +40,16 @@ pub enum ParamKind {
 }
 
 impl ParamKind {
+    pub(super) fn valueType(self) -> Type {
+        match self {
+            Self::I32 => Type::Int,
+            Self::I64 => Type::Long,
+            Self::F32 => Type::Float,
+            Self::F64 => Type::Double,
+            Self::Ref => Type::Ref,
+        }
+    }
+
     fn is_xmm(&self) -> bool {
         matches!(self, Self::F32 | Self::F64)
     }
@@ -1138,89 +1148,11 @@ impl<'a> X86Emitter<'a> {
     // ---- value selection ---------------------------------------------------
 
     fn is_xmm(&self, node: NodeId) -> bool {
-        self.is_xmm_deep(node, 0)
-    }
-
-    fn is_xmm_deep(&self, node: NodeId, depth: u8) -> bool {
-        if node == NONE {
-            return false;
-        }
-        let n = self.gvn.node(node);
-        if matches!(n.op, Opcode::Phi) {
-            // Phi nodes carry no static type (`compute_type` yields
-            // `Type::None`); their kind is that of their value inputs —
-            // every input except the trailing Region control.  Follow
-            // input chains with a depth cap so phi cycles terminate.
-            if depth >= 32 {
-                return false;
-            }
-            let values = &n.inputs[..n.inputs.len().saturating_sub(1)];
-            return values
-                .iter()
-                .any(|&i| i != NONE && self.is_xmm_deep(i, depth + 1));
-        }
-        if let Opcode::Parm(slot) = n.op {
-            return self
-                .param_kinds
-                .get(&(slot as usize))
-                .map(|k| k.is_xmm())
-                .unwrap_or(false);
-        }
-        matches!(n.ty, Type::Float | Type::Double)
-            || matches!(
-                n.op,
-                Opcode::ConF(_)
-                    | Opcode::ConD(_)
-                    | Opcode::LoadF
-                    | Opcode::LoadD
-                    | Opcode::AddF
-                    | Opcode::SubF
-                    | Opcode::MulF
-                    | Opcode::DivF
-                    | Opcode::NegF
-                    | Opcode::AddD
-                    | Opcode::SubD
-                    | Opcode::MulD
-                    | Opcode::DivD
-                    | Opcode::NegD
-                    | Opcode::I2F
-                    | Opcode::I2D
-                    | Opcode::L2F
-                    | Opcode::L2D
-                    | Opcode::F2D
-                    | Opcode::D2F
-            )
+        matches!(self.alloc.valueTypes.get(node), Some(Type::Float | Type::Double))
     }
 
     fn is_wide_gp(&self, node: NodeId) -> bool {
-        self.is_wide_gp_deep(node, 0)
-    }
-
-    fn is_wide_gp_deep(&self, node: NodeId, depth: u8) -> bool {
-        if node == NONE {
-            return false;
-        }
-        let n = self.gvn.node(node);
-        if matches!(n.op, Opcode::Phi) {
-            if depth >= 32 {
-                return false;
-            }
-            let values = &n.inputs[..n.inputs.len().saturating_sub(1)];
-            return values
-                .iter()
-                .any(|&i| i != NONE && self.is_wide_gp_deep(i, depth + 1));
-        }
-        if let Opcode::Parm(slot) = n.op {
-            return self
-                .param_kinds
-                .get(&(slot as usize))
-                .map(|k| k.is_wide())
-                .unwrap_or(false);
-        }
-        // IfException carries the tagged exception reference across the
-        // handler edge; it is always a full 64-bit word.
-        matches!(n.ty, Type::Long | Type::Ref)
-            || matches!(n.op, Opcode::ConL(_) | Opcode::ConP(_) | Opcode::IfException)
+        matches!(self.alloc.valueTypes.get(node), Some(Type::Long | Type::Ref))
     }
 
     fn emit_value(&mut self, node: NodeId) -> Result<(), BackendError> {
@@ -1467,24 +1399,7 @@ impl<'a> X86Emitter<'a> {
     // ---- pure node selection ----------------------------------------------
 
     fn is_double_node(&self, node: NodeId) -> bool {
-        self.is_double_node_deep(node, 0)
-    }
-
-    fn is_double_node_deep(&self, node: NodeId, depth: u8) -> bool {
-        if node == NONE {
-            return false;
-        }
-        let n = self.gvn.node(node);
-        if matches!(n.op, Opcode::Phi) {
-            if depth >= 32 {
-                return false;
-            }
-            let values = &n.inputs[..n.inputs.len().saturating_sub(1)];
-            return values
-                .iter()
-                .any(|&i| i != NONE && self.is_double_node_deep(i, depth + 1));
-        }
-        n.ty == Type::Double
+        self.alloc.valueTypes.get(node) == Some(&Type::Double)
     }
 
     fn emit_pure_gp(&mut self, node: NodeId) -> Result<(), BackendError> {
@@ -1816,11 +1731,11 @@ impl<'a> X86Emitter<'a> {
             .sse_load_mem(XMMRegister::XMM1, Register::FP, self.temp_disp(t), double)?;
         self.free_temp();
         // ucomiss/ucomisd xmm0,xmm1
-        self.asm.emit_rex(double, false, false, false);
-        self.buf
-            .write(&[if double { 0x66 } else { 0x0f }, 0x2e, 0xc1])?;
+        if double {
+            self.buf.write_byte(0x66)?;
+        }
+        self.buf.write(&[0x0f, 0x2e, 0xc1])?;
         // NaN -> greater_nan ? 1 : -1 ; else CF->-1, ZF->0, else 1
-        let start = self.pos();
         let nan_jp = self.emit_jmp_local_cc(XCond::P)?;
         let less_jb = self.emit_jmp_local_cc(XCond::B)?;
         let eq_je = self.emit_jmp_local_cc(XCond::E)?;
@@ -1839,7 +1754,6 @@ impl<'a> X86Emitter<'a> {
         self.patch_local(end_jmp, self.pos())?;
         self.patch_local(end2, self.pos())?;
         self.patch_local(end3, self.pos())?;
-        let _ = start;
         Ok(())
     }
 

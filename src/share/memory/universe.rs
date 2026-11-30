@@ -179,10 +179,16 @@ impl Universe {
     /// HotSpot `Universe::heap()->collect()`.
     pub fn collect_heap(&self, cause: GCCause) -> Result<(), &'static str> {
         let mut guard = self.heap.lock().unwrap();
-        match guard.as_mut() {
+        let start = std::time::Instant::now();
+        let result = match guard.as_mut() {
             Some(heap) => heap.collect(cause).map_err(|_| "GC failed"),
             None => Err("Heap not initialized"),
+        };
+        if result.is_ok() {
+            crate::share::services::management::Management::global()
+                .record_gc(start.elapsed());
         }
+        result
     }
 
     /// Returns the kind of the currently active CollectedHeap, if initialized

@@ -29,6 +29,16 @@ fn os_tid() -> u64 {
     OS_TID.with(|t| *t)
 }
 
+fn traceBlocking() -> bool {
+    static traceBlocking: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *traceBlocking.get_or_init(|| std::env::var_os("JVM25_BLOCKTRACE").is_some())
+}
+
+fn traceShare() -> bool {
+    static traceShare: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *traceShare.get_or_init(|| std::env::var_os("JVM25_SHARE_TRACE").is_some())
+}
+
 struct Inner<T> {
     value: UnsafeCell<T>,
     /// Number of outstanding shared borrows; `-1` while mutably borrowed.
@@ -61,27 +71,12 @@ impl<T> Share<T> {
         }
     }
 
-<<<<<<< HEAD
-    fn borrowGuard(&self, operation: &str) -> ReentrantMutexGuard<'_, Inner<T>> {
-        if let Some(guard) = self.0.try_lock() {
-            return guard;
-        }
-        static traceBlocking: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *traceBlocking.get_or_init(|| std::env::var_os("JVM25_BLOCKTRACE").is_some()) {
-            eprintln!("[block] share-{operation}-wait tid={:?}", std::thread::current().id());
-        }
-        self.0.lock()
-    }
-
-    pub fn borrow(&self) -> ShareRef<'_, T> {
-        let guard = self.borrowGuard("borrow");
-=======
     #[track_caller]
     fn mark_holder(&self) {
         self.holder.store(os_tid(), Ordering::Relaxed);
         self.holder_site
             .store(std::panic::Location::caller() as *const _ as usize, Ordering::Relaxed);
-        if std::env::var_os("JVM25_SHARE_TRACE").is_some()
+        if traceShare()
             && std::any::type_name::<T>().contains("ObjArrayOop")
         {
             let bt = Box::new(std::backtrace::Backtrace::force_capture());
@@ -106,7 +101,7 @@ impl<T> Share<T> {
         let guard = match self.inner.try_lock() {
             Some(guard) => guard,
             None => {
-                if std::env::var_os("JVM25_BLOCKTRACE").is_some() {
+                if traceBlocking() {
                     eprintln!(
                         "[block] share-borrow-wait tid={} holder={} share={:p}{} frame={}",
                         os_tid(),
@@ -124,7 +119,6 @@ impl<T> Share<T> {
                 guard
             }
         };
->>>>>>> 47a5aa0745674e6be15c2937f3493aa56b1bca78
         if guard.borrows.get() < 0 {
             panic!("already mutably borrowed");
         }
@@ -145,13 +139,10 @@ impl<T> Share<T> {
 
     #[track_caller]
     pub fn borrow_mut(&self) -> ShareMut<'_, T> {
-<<<<<<< HEAD
-        let guard = self.borrowGuard("borrowmut");
-=======
         let guard = match self.inner.try_lock() {
             Some(guard) => guard,
             None => {
-                if std::env::var_os("JVM25_BLOCKTRACE").is_some() {
+                if traceBlocking() {
                     eprintln!(
                         "[block] share-borrowmut-wait tid={} holder={} share={:p}{} frame={}",
                         os_tid(),
@@ -167,9 +158,8 @@ impl<T> Share<T> {
                 guard
             }
         };
->>>>>>> 47a5aa0745674e6be15c2937f3493aa56b1bca78
         if guard.borrows.get() != 0 {
-            if std::env::var_os("JVM25_SHARE_TRACE").is_some() {
+            if traceShare() {
                 let bt = self.holder_bt.load(Ordering::Relaxed);
                 let bt_txt = if bt != 0 {
                     format!("\n{}", unsafe { &*(bt as *const std::backtrace::Backtrace) })

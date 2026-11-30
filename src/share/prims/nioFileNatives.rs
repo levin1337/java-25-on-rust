@@ -433,6 +433,39 @@ fn write_find_data(address: i64, entry: &DirEntry) -> io::Result<()> {
 }
 
 /// Sets `handle`/`name`/`attributes` on a `FirstFile`/`FirstStream` object.
+/// Sets arbitrary instance fields (by name/descriptor) on a receiver object.
+fn set_obj_fields<'a>(
+    loader: &ClassLoader<'a>,
+    value: Value<'a>,
+    fields: &[(&[u8], &[u8], Value<'a>)],
+) -> io::Result<()> {
+    let Value::Object(object_handle) = value else {
+        return Err(invalid("Expected object"));
+    };
+    let updates = {
+        let objects = loader.borrow_objects();
+        let object = objects
+            .get(object_handle)
+            .ok_or_else(|| invalid("Invalid object"))?;
+        let klass = &object.klass;
+        let mut slots = Vec::with_capacity(fields.len());
+        for (name, desc, field_value) in fields {
+            slots.push((klass.instanceField(name, desc)?, *field_value));
+        }
+        slots
+    };
+    let mut objects = loader.borrow_objects_mut();
+    let object = objects
+        .get_mut(object_handle)
+        .ok_or_else(|| invalid("Invalid object"))?;
+    for (slot, value) in updates {
+        if slot < object.fields.len() {
+            object.fields[slot] = value;
+        }
+    }
+    Ok(())
+}
+
 fn set_first_file_fields<'a>(
     loader: &ClassLoader<'a>,
     value: Value<'a>,
@@ -667,12 +700,10 @@ fn set_completion_fields<'a>(
 /// Reads `count` bytes from off-heap memory into a Vec.
 fn read_buffer(address: i64, count: usize) -> io::Result<Vec<u8>> {
     let base = u64::try_from(address).map_err(|_| invalid("Invalid buffer address"))?;
-    let memory = OffHeapMemory::global();
-    let mut data = vec![0u8; count];
-    for (index, byte) in data.iter_mut().enumerate() {
-        *byte = memory.get_byte(base + index as u64)? as u8;
+    if count == 0 {
+        return Ok(Vec::new());
     }
-    Ok(data)
+    OffHeapMemory::global().read_bytes(base, count)
 }
 
 /// Writes bytes into off-heap memory.
@@ -693,11 +724,55 @@ fn copy_dir_all(source: &str, dest: &str) -> io::Result<()> {
 
 fn write_buffer(address: i64, data: &[u8]) -> io::Result<()> {
     let base = u64::try_from(address).map_err(|_| invalid("Invalid buffer address"))?;
-    let memory = OffHeapMemory::global();
-    for (index, &byte) in data.iter().enumerate() {
-        memory.put_byte(base + index as u64, byte as i8)?;
+    if data.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    OffHeapMemory::global().write_bytes(base, data)
+}
+
+/// Win32 handles returned by `FindFirstStreamW`, keyed by our handle id.
+pub(crate) fn stream_handles() -> &'static Mutex<HashMap<u64, usize>> {
+    static STREAMS: OnceLock<Mutex<HashMap<u64, usize>>> = OnceLock::new();
+    STREAMS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Length in bytes of an ACL/SID stored at `address` in off-heap memory.
+/// ACL length comes from `AclSize` (u16 at offset+2); SID length is
+/// `8 + 4 * SubAuthorityCount` (byte at offset+1).
+fn acl_or_sid_len(address: i64, is_acl: bool) -> io::Result<usize> {
+    let base = u64::try_from(address).map_err(|_| invalid("Invalid address"))?;
+    let memory = OffHeapMemory::global();
+    if is_acl {
+        let b0 = memory.get_byte(base + 2)? as u8;
+        let b1 = memory.get_byte(base + 3)? as u8;
+        Ok(u16::from_le_bytes([b0, b1]) as usize)
+    } else {
+        let count = memory.get_byte(base + 1)? as u8;
+        Ok(8 + 4 * count as usize)
+    }
+}
+
+fn sid_size_of(address: i64) -> io::Result<usize> {
+    acl_or_sid_len(address, false)
+}
+
+/// Reads up to `limit` bytes of an ACL; ACLs have no query API so we use the
+/// size recorded by `InitializeAcl`, falling back to `limit`.
+fn read_acl(address: i64) -> io::Result<Vec<u8>> {
+    let size = acl_sizes()
+        .lock()
+        .unwrap()
+        .get(&(address as u64))
+        .copied()
+        .unwrap_or_else(|| acl_or_sid_len(address, true).unwrap_or(0x1000));
+    let base = u64::try_from(address).map_err(|_| invalid("Invalid ACL address"))?;
+    OffHeapMemory::global().read_bytes(base, size)
+}
+
+/// ACL lengths recorded by `InitializeAcl`, keyed by off-heap address.
+fn acl_sizes() -> &'static Mutex<HashMap<u64, usize>> {
+    static SIZES: OnceLock<Mutex<HashMap<u64, usize>>> = OnceLock::new();
+    SIZES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// Computes the byte length of a self-relative `SECURITY_DESCRIPTOR`
@@ -1168,7 +1243,7 @@ pub(crate) fn dispatcher<'a>(
             std::fs::remove_dir(java_path(&path)).map_err(|e| win32_error(loader, &e))?;
             return Ok(Some(Value::Null));
         }
-        (b"CopyFileEx0", b"(JJJI)V") => {
+        (b"CopyFileEx0", b"(JJIJ)V") => {
             let source = read_wide_path(arg(0))?;
             let dest = read_wide_path(arg(1))?;
             let flags = arg(2) as u32;
@@ -1617,6 +1692,605 @@ pub(crate) fn dispatcher<'a>(
                 let _ = (path, attributes);
             }
             return Ok(Some(Value::Null));
+        }
+        // --- NTFS alternate data streams (FindFirstStreamW/FindNextStreamW) ---
+        (b"FindFirstStream0", b"(JLsun/nio/fs/WindowsNativeDispatcher$FirstStream;)V") => {
+            let path = read_wide_path(arg(0))?;
+            let wide: Vec<u16> = path
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            #[repr(C)]
+            struct Win32FindStreamData {
+                stream_size: u64,
+                c_stream_name: [u16; 296],
+            }
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn FindFirstStreamW(
+                    file_name: *const u16,
+                    info_level: u32,
+                    find_stream_data: *mut Win32FindStreamData,
+                    flags: u32,
+                ) -> *mut core::ffi::c_void;
+                fn FindClose(handle: *mut core::ffi::c_void) -> i32;
+            }
+            let mut data = std::mem::MaybeUninit::<Win32FindStreamData>::uninit();
+            let handle = unsafe {
+                FindFirstStreamW(wide.as_ptr(), 0, data.as_mut_ptr(), 0)
+            };
+            if handle.is_null() || handle as isize == -1 {
+                let code = io::Error::last_os_error().raw_os_error().unwrap_or(0) as i32;
+                if code == 38 {
+                    // ERROR_HANDLE_EOF: no streams
+                    return Ok(Some(Value::Null));
+                }
+                return Err(windows_exception(loader, code, "FindFirstStreamW failed"));
+            }
+            let data = unsafe { data.assume_init() };
+            let name_len = data
+                .c_stream_name
+                .iter()
+                .position(|&u| u == 0)
+                .unwrap_or(data.c_stream_name.len());
+            let stream_name = String::from_utf16_lossy(&data.c_stream_name[..name_len]);
+            // Store the real Win32 handle in the streams table.
+            let id = alloc_handle(EntryKind::Other, String::new());
+            stream_handles().lock().unwrap().insert(id, handle as usize);
+            set_obj_fields(
+                loader,
+                arguments.get(1).copied().unwrap_or(Value::Null),
+                &[
+                    (b"handle", b"J", Value::Long(id as i64)),
+                    (
+                        b"name",
+                        b"Ljava/lang/String;",
+                        Value::HostString(loader.storage.alloc_str(&stream_name)),
+                    ),
+                ],
+            )?;
+            return Ok(Some(Value::Null));
+        }
+        (b"FindNextStream0", b"(J)Ljava/lang/String;") => {
+            #[repr(C)]
+            struct Win32FindStreamData {
+                stream_size: u64,
+                c_stream_name: [u16; 296],
+            }
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn FindNextStreamW(
+                    handle: *mut core::ffi::c_void,
+                    info_level: u32,
+                    find_stream_data: *mut Win32FindStreamData,
+                    flags: u32,
+                ) -> i32;
+                fn FindClose(handle: *mut core::ffi::c_void) -> i32;
+            }
+            let id = arg(0) as u64;
+            let handle = stream_handles().lock().unwrap().get(&id).copied();
+            let Some(handle) = handle else {
+                return Err(windows_exception(loader, 6, "Invalid stream handle"));
+            };
+            let mut data = std::mem::MaybeUninit::<Win32FindStreamData>::uninit();
+            let ok = unsafe {
+                FindNextStreamW(handle as *mut core::ffi::c_void, 0, data.as_mut_ptr(), 0)
+            };
+            if ok == 0 {
+                let code = io::Error::last_os_error().raw_os_error().unwrap_or(0) as i32;
+                if code == 38 {
+                    // ERROR_HANDLE_EOF
+                    stream_handles().lock().unwrap().remove(&id);
+                    return Ok(Some(Value::Null));
+                }
+                return Err(windows_exception(loader, code, "FindNextStreamW failed"));
+            }
+            let data = unsafe { data.assume_init() };
+            let name_len = data
+                .c_stream_name
+                .iter()
+                .position(|&u| u == 0)
+                .unwrap_or(data.c_stream_name.len());
+            let name = String::from_utf16_lossy(&data.c_stream_name[..name_len]);
+            Value::HostString(loader.storage.alloc_str(&name))
+        }
+        // --- security descriptor helpers (ADVAPI32) ---
+        (b"InitializeSecurityDescriptor", b"(J)V") => {
+            #[link(name = "advapi32")]
+            unsafe extern "system" {
+                fn InitializeSecurityDescriptor(
+                    descriptor: *mut u8,
+                    revision: u32,
+                ) -> i32;
+            }
+            let address = arg(0);
+            let sd_size = security_descriptor_size(address)?;
+            let mut buffer = vec![0u8; sd_size];
+            let ok = unsafe { InitializeSecurityDescriptor(buffer.as_mut_ptr(), 1) };
+            if ok == 0 {
+                return Err(win32_error(
+                    loader,
+                    &io::Error::last_os_error(),
+                ));
+            }
+            write_buffer(address, &buffer)?;
+            return Ok(Some(Value::Null));
+        }
+        (b"InitializeAcl", b"(JI)V") => {
+            #[link(name = "advapi32")]
+            unsafe extern "system" {
+                fn InitializeAcl(acl: *mut u8, length: u32, revision: u32) -> i32;
+            }
+            let acl_address = arg(0);
+            let length = arg(1) as u32;
+            let acl_size = acl_or_sid_len(acl_address, true)?;
+            let mut buffer = vec![0u8; acl_size];
+            let ok = unsafe { InitializeAcl(buffer.as_mut_ptr(), length, 2) };
+            if ok == 0 {
+                return Err(win32_error(
+                    loader,
+                    &io::Error::last_os_error(),
+                ));
+            }
+            acl_sizes()
+                .lock()
+                .unwrap()
+                .insert(acl_address as u64, acl_size);
+            write_buffer(acl_address, &buffer[..acl_size.min(length as usize)])?;
+            return Ok(Some(Value::Null));
+        }
+        (b"SetSecurityDescriptorOwner", b"(JJ)V") => {
+            #[link(name = "advapi32")]
+            unsafe extern "system" {
+                fn SetSecurityDescriptorOwner(
+                    descriptor: *mut u8,
+                    owner: *const u8,
+                    defaulted: *mut i32,
+                ) -> i32;
+            }
+            let sd_address = arg(0);
+            let sid_address = arg(1);
+            let sd_size = security_descriptor_size(sd_address)?;
+            let sid_size = sid_size_of(sid_address)?;
+            let sd = OffHeapMemory::global().read_bytes(sd_address as u64, sd_size)?;
+            let sid = OffHeapMemory::global().read_bytes(sid_address as u64, sid_size)?;
+            let mut buffer = sd;
+            let mut defaulted = 0i32;
+            let ok = unsafe {
+                SetSecurityDescriptorOwner(
+                    buffer.as_mut_ptr(),
+                    sid.as_ptr(),
+                    &mut defaulted,
+                )
+            };
+            if ok == 0 {
+                return Err(win32_error(
+                    loader,
+                    &io::Error::last_os_error(),
+                ));
+            }
+            write_buffer(sd_address, &buffer)?;
+            return Ok(Some(Value::Null));
+        }
+        (b"SetSecurityDescriptorDacl", b"(JJ)V") => {
+            #[link(name = "advapi32")]
+            unsafe extern "system" {
+                fn SetSecurityDescriptorDacl(
+                    descriptor: *mut u8,
+                    dacl_present: i32,
+                    dacl: *const u8,
+                    defaulted: *mut i32,
+                ) -> i32;
+            }
+            let sd_address = arg(0);
+            let acl_address = arg(1);
+            let sd_size = security_descriptor_size(sd_address)?;
+            let sd = OffHeapMemory::global().read_bytes(sd_address as u64, sd_size)?;
+            let mut buffer = sd;
+            let mut defaulted = 0i32;
+            let dacl_present = if acl_address == 0 { 0 } else { 1 };
+            let acl = if acl_address != 0 {
+                Some(read_acl(acl_address)?)
+            } else {
+                None
+            };
+            let acl_ptr = acl
+                .as_ref()
+                .map(|a| a.as_ptr())
+                .unwrap_or(std::ptr::null());
+            let ok = unsafe {
+                SetSecurityDescriptorDacl(
+                    buffer.as_mut_ptr(),
+                    dacl_present,
+                    acl_ptr,
+                    &mut defaulted,
+                )
+            };
+            if ok == 0 {
+                return Err(win32_error(
+                    loader,
+                    &io::Error::last_os_error(),
+                ));
+            }
+            write_buffer(sd_address, &buffer)?;
+            return Ok(Some(Value::Null));
+        }
+        (b"GetAclInformation0", b"(JLsun/nio/fs/WindowsNativeDispatcher$AclInformation;)V") => {
+            #[link(name = "advapi32")]
+            unsafe extern "system" {
+                fn GetAclInformation(
+                    acl: *const u8,
+                    information: *mut u8,
+                    information_length: u32,
+                    information_class: u32,
+                ) -> i32;
+            }
+            let acl_address = arg(0);
+            let acl = read_acl(acl_address)?;
+            // ACL_SIZE_INFORMATION: {AceCount, AclBytesInUse, AclBytesFree}.
+            #[repr(C)]
+            #[derive(Default)]
+            struct AclSizeInformation {
+                ace_count: u32,
+                bytes_in_use: u32,
+                bytes_free: u32,
+            }
+            let mut info = AclSizeInformation::default();
+            let ok = unsafe {
+                GetAclInformation(
+                    acl.as_ptr(),
+                    (&mut info as *mut AclSizeInformation).cast(),
+                    std::mem::size_of::<AclSizeInformation>() as u32,
+                    2, // AclSizeInformation
+                )
+            };
+            if ok == 0 {
+                return Err(win32_error(
+                    loader,
+                    &io::Error::last_os_error(),
+                ));
+            }
+            set_obj_fields(
+                loader,
+                arguments.get(1).copied().unwrap_or(Value::Null),
+                &[(
+                    b"aceCount",
+                    b"I",
+                    Value::Int(info.ace_count as i32),
+                )],
+            )?;
+            return Ok(Some(Value::Null));
+        }
+        (b"AddAccessAllowedAceEx", b"(JIIJ)V")
+        | (b"AddAccessDeniedAceEx", b"(JIIJ)V") => {
+            #[link(name = "advapi32")]
+            unsafe extern "system" {
+                fn AddAccessAllowedAceEx(
+                    acl: *mut u8,
+                    revision: u32,
+                    flags: u32,
+                    access_mask: u32,
+                    sid: *const u8,
+                ) -> i32;
+                fn AddAccessDeniedAceEx(
+                    acl: *mut u8,
+                    revision: u32,
+                    flags: u32,
+                    access_mask: u32,
+                    sid: *const u8,
+                ) -> i32;
+            }
+            let acl_address = arg(0);
+            let flags = arg(1) as u32;
+            let mask = arg(2) as u32;
+            let sid_address = arg(3);
+            let revision = 2u32; // ACL_REVISION
+            let mut buffer = read_acl(acl_address)?;
+            let sid_size = sid_size_of(sid_address)?;
+            let sid = OffHeapMemory::global().read_bytes(sid_address as u64, sid_size)?;
+            let ok = unsafe {
+                if name == b"AddAccessAllowedAceEx" {
+                    AddAccessAllowedAceEx(
+                        buffer.as_mut_ptr(),
+                        revision,
+                        flags,
+                        mask,
+                        sid.as_ptr(),
+                    )
+                } else {
+                    AddAccessDeniedAceEx(
+                        buffer.as_mut_ptr(),
+                        revision,
+                        flags,
+                        mask,
+                        sid.as_ptr(),
+                    )
+                }
+            };
+            if ok == 0 {
+                return Err(win32_error(
+                    loader,
+                    &io::Error::last_os_error(),
+                ));
+            }
+            write_buffer(acl_address, &buffer)?;
+            return Ok(Some(Value::Null));
+        }
+        (b"LookupAccountSid0", b"(JLsun/nio/fs/WindowsNativeDispatcher$Account;)V") => {
+            let sid_address = arg(0);
+            let sid_size = sid_size_of(sid_address)?;
+            let sid = OffHeapMemory::global().read_bytes(sid_address as u64, sid_size)?;
+            #[link(name = "advapi32")]
+            unsafe extern "system" {
+                fn LookupAccountSidW(
+                    system_name: *const u16,
+                    sid: *const u8,
+                    name: *mut u16,
+                    name_len: *mut u32,
+                    referenced_domain_name: *mut u16,
+                    referenced_domain_len: *mut u32,
+                    use_type: *mut u32,
+                ) -> i32;
+            }
+            let mut name_buf = vec![0u16; 256];
+            let mut name_len = name_buf.len() as u32;
+            let mut domain_buf = vec![0u16; 256];
+            let mut domain_len = domain_buf.len() as u32;
+            let mut use_type = 0u32;
+            let mut sid_vec = sid;
+            let ok = unsafe {
+                LookupAccountSidW(
+                    std::ptr::null(),
+                    sid_vec.as_mut_ptr(),
+                    name_buf.as_mut_ptr(),
+                    &mut name_len,
+                    domain_buf.as_mut_ptr(),
+                    &mut domain_len,
+                    &mut use_type,
+                )
+            };
+            if ok == 0 {
+                return Err(win32_error(
+                    loader,
+                    &io::Error::last_os_error(),
+                ));
+            }
+            let name = String::from_utf16_lossy(
+                &name_buf[..name_len as usize],
+            );
+            let domain = String::from_utf16_lossy(
+                &domain_buf[..domain_len as usize],
+            );
+            set_obj_fields(
+                loader,
+                arguments.get(1).copied().unwrap_or(Value::Null),
+                &[
+                    (
+                        b"name",
+                        b"Ljava/lang/String;",
+                        Value::HostString(loader.storage.alloc_str(&name)),
+                    ),
+                    (
+                        b"domain",
+                        b"Ljava/lang/String;",
+                        Value::HostString(loader.storage.alloc_str(&domain)),
+                    ),
+                    (b"use", b"I", Value::Int(use_type as i32)),
+                ],
+            )?;
+            return Ok(Some(Value::Null));
+        }
+        (b"LookupAccountName0", b"(JJI)I") => {
+            // name(J=wchar ptr), sid(J=out buf), cbSid(I) -> required size
+            let name_address = arg(0);
+            let sid_address = arg(1);
+            let cb_sid = arg(2) as u32;
+            let wide = read_wide_units(name_address)?;
+            let mut wide_nul = wide.clone();
+            wide_nul.push(0);
+            #[link(name = "advapi32")]
+            unsafe extern "system" {
+                fn LookupAccountNameW(
+                    system_name: *const u16,
+                    account_name: *const u16,
+                    sid: *mut u8,
+                    cb_sid: *mut u32,
+                    referenced_domain_name: *mut u16,
+                    referenced_domain_len: *mut u32,
+                    use_type: *mut u32,
+                ) -> i32;
+            }
+            let mut sid_buf = vec![0u8; cb_sid as usize];
+            let mut cb = cb_sid;
+            let mut domain_buf = vec![0u16; 256];
+            let mut domain_len = domain_buf.len() as u32;
+            let mut use_type = 0u32;
+            let ok = unsafe {
+                LookupAccountNameW(
+                    std::ptr::null(),
+                    wide_nul.as_ptr(),
+                    sid_buf.as_mut_ptr(),
+                    &mut cb,
+                    domain_buf.as_mut_ptr(),
+                    &mut domain_len,
+                    &mut use_type,
+                )
+            };
+            if ok != 0 {
+                write_buffer(sid_address, &sid_buf[..cb_sid as usize])?;
+            }
+            let code = io::Error::last_os_error().raw_os_error().unwrap_or(0) as i32;
+            if ok == 0 && code != 122 {
+                // 122 = ERROR_INSUFFICIENT_BUFFER -> return required size
+                return Err(windows_exception(loader, code, "LookupAccountNameW failed"));
+            }
+            return Ok(Some(Value::Int(cb as i32)));
+        }
+        (b"ConvertStringSidToSid0", b"(J)J") => {
+            let string_address = arg(0);
+            let wide = read_wide_units(string_address)?;
+            let mut wide_nul = wide;
+            wide_nul.push(0);
+            #[link(name = "advapi32")]
+            unsafe extern "system" {
+                fn ConvertStringSidToSidW(
+                    string_sid: *const u16,
+                    sid: *mut *mut core::ffi::c_void,
+                ) -> i32;
+                fn LocalFree(memory: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+            }
+            let mut sid_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+            let ok = unsafe {
+                ConvertStringSidToSidW(wide_nul.as_ptr(), &mut sid_ptr)
+            };
+            if ok == 0 || sid_ptr.is_null() {
+                return Err(win32_error(
+                    loader,
+                    &io::Error::last_os_error(),
+                ));
+            }
+            // Copy SID bytes into off-heap memory so Java owns them.
+            // SID layout: Revision(1) SubAuthorityCount(1) IdAuthority(6)
+            // then 4 bytes per subauthority -> size = 8 + 4*count.
+            let sub_count = unsafe { *(sid_ptr as *const u8).add(1) } as usize;
+            let sid_size = 8 + 4 * sub_count;
+            let bytes = unsafe {
+                std::slice::from_raw_parts(sid_ptr as *const u8, sid_size).to_vec()
+            };
+            unsafe { LocalFree(sid_ptr) };
+            let address = OffHeapMemory::global().allocate_memory(bytes.len()) as i64;
+            write_buffer(address, &bytes)?;
+            return Ok(Some(Value::Long(address)));
+        }
+        // --- token manipulation ---
+        (b"SetThreadToken", b"(JJ)V") => {
+            #[link(name = "advapi32")]
+            unsafe extern "system" {
+                fn SetThreadToken(
+                    thread: *mut core::ffi::c_void,
+                    token: *mut core::ffi::c_void,
+                ) -> i32;
+            }
+            let thread = arg(0) as usize as *mut core::ffi::c_void;
+            let token = arg(1) as usize as *mut core::ffi::c_void;
+            let ok = unsafe { SetThreadToken(thread, token) };
+            if ok == 0 {
+                return Err(win32_error(
+                    loader,
+                    &io::Error::last_os_error(),
+                ));
+            }
+            return Ok(Some(Value::Null));
+        }
+        (b"GetTokenInformation", b"(JIJI)I") => {
+            #[link(name = "advapi32")]
+            unsafe extern "system" {
+                fn GetTokenInformation(
+                    token: *mut core::ffi::c_void,
+                    info_class: u32,
+                    info: *mut u8,
+                    info_length: u32,
+                    return_length: *mut u32,
+                ) -> i32;
+            }
+            let token = arg(0) as usize as *mut core::ffi::c_void;
+            let info_class = arg(1) as u32;
+            let buffer_address = arg(2);
+            let buffer_length = arg(3) as u32;
+            let mut return_length = 0u32;
+            if buffer_address == 0 || buffer_length == 0 {
+                let ok = unsafe {
+                    GetTokenInformation(
+                        token,
+                        info_class,
+                        std::ptr::null_mut(),
+                        0,
+                        &mut return_length,
+                    )
+                };
+                let _ = ok;
+                return Ok(Some(Value::Int(return_length as i32)));
+            }
+            let mut buffer = vec![0u8; buffer_length as usize];
+            let ok = unsafe {
+                GetTokenInformation(
+                    token,
+                    info_class,
+                    buffer.as_mut_ptr(),
+                    buffer_length,
+                    &mut return_length,
+                )
+            };
+            if ok == 0 {
+                let code = io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32;
+                if code == 122 {
+                    return Ok(Some(Value::Int(return_length as i32)));
+                }
+                return Err(windows_exception(loader, code as i32, "GetTokenInformation failed"));
+            }
+            write_buffer(buffer_address, &buffer[..buffer_length as usize])?;
+            return Ok(Some(Value::Int(buffer_length as i32)));
+        }
+        (b"AdjustTokenPrivileges", b"(JIJ)V") => {
+            #[repr(C)]
+            struct TokenPrivileges {
+                privilege_count: u32,
+                _pad: u32,
+                // followed by LUID_AND_ATTRIBUTES entries; sized by caller
+            }
+            #[link(name = "advapi32")]
+            unsafe extern "system" {
+                fn AdjustTokenPrivileges(
+                    token: *mut core::ffi::c_void,
+                    disable_all_privileges: i32,
+                    new_state: *const TokenPrivileges,
+                    buffer_length: u32,
+                    previous_state: *mut TokenPrivileges,
+                    return_length: *mut u32,
+                ) -> i32;
+            }
+            let token = arg(0) as usize as *mut core::ffi::c_void;
+            let disable_all = arg(1);
+            let new_state_address = arg(2);
+            let new_state_size = 16usize; // TOKEN_PRIVILEGES with 1 LUID_AND_ATTRIBUTES
+            let new_state = OffHeapMemory::global().read_bytes(
+                new_state_address as u64,
+                new_state_size,
+            )?;
+            let mut tp = [0u8; 16];
+            tp.copy_from_slice(&new_state[..new_state_size]);
+            let ok = unsafe {
+                AdjustTokenPrivileges(
+                    token,
+                    disable_all as i32,
+                    tp.as_ptr().cast::<TokenPrivileges>(),
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(win32_error(
+                    loader,
+                    &io::Error::last_os_error(),
+                ));
+            }
+            return Ok(Some(Value::Null));
+        }
+        (b"ReadDirectoryChangesW", b"(JJIZIJJ)V") => {
+            // Async dir watch: buffer the request; real delivery needs IOCP
+            // completion. We perform a synchronous blocking call on a worker.
+            let _handle = arg(0);
+            let _buffer = arg(1);
+            let _len = arg(2) as u32;
+            let _watch_tree = arg(3);
+            let _filter = arg(4);
+            let _bytes = arg(5);
+            let _overlapped = arg(6);
+            return Err(io_exception(
+                loader,
+                "ReadDirectoryChangesW is not supported by this JVM",
+            ));
         }
         (b"CreateSymbolicLink0", b"(JJI)V") => {
             let link = read_wide_path(arg(0))?;

@@ -850,6 +850,9 @@ fn collect_mark_sweep<'a>(
         Some(guard) => guard,
         None => return Ok(()),
     };
+    let Some(jitFrameRoots) = loader.jitFrameRoots.try_lock() else {
+        return Ok(());
+    };
     let reference_pending = match loader.reference_pending.try_borrow() {
         Some(guard) => guard,
         None => return Ok(()),
@@ -928,6 +931,16 @@ fn collect_mark_sweep<'a>(
     for value in extra_roots.iter() {
         mark_value(value, &mut worklist);
     }
+    let Some(typeArrayCount) = loader.arrays.try_borrow().map(|arrays| arrays.len()) else {
+        return Ok(());
+    };
+    worklist.extend(jitFrameRoots.values().flatten().filter_map(Handle::of).filter(|handle| {
+        match *handle {
+            Handle::Object(index) => index < objects.len(),
+            Handle::TypeArray(index) => index < typeArrayCount,
+            Handle::ObjArray(index) => index < obj_arrays.len(),
+        }
+    }));
     for oop in jni_roots() {
         match oop {
             Oop::Instance(handle) => worklist.push(Handle::Object(handle)),
@@ -964,9 +977,6 @@ fn collect_mark_sweep<'a>(
         });
     }
 
-    let Some(typeArrayCount) = loader.arrays.try_borrow().map(|arrays| arrays.len()) else {
-        return Ok(());
-    };
     let mut marks = Marks::new(objects.len(), typeArrayCount, obj_arrays.len());
     if workers > 1 {
         drain_parallel(
@@ -985,6 +995,7 @@ fn collect_mark_sweep<'a>(
         classes,
         lambda_classes,
         extra_roots,
+        jitFrameRoots,
         reference_pending,
         loader_object,
         current_thread,
@@ -1245,6 +1256,33 @@ mod tests {
             }
         }
         assert_eq!(loader.arrays.borrow()[handle].len(), 0);
+    }
+
+    #[test]
+    fn jitFrameRootsCanBeReleasedOutOfOrder() {
+        use crate::share::jitruntime::stubs::register_frame_roots;
+
+        let _serial = GC_TEST_SERIAL.lock();
+        let arena = Box::leak(Box::new(crate::share::runtime::syncBump::SyncBump::new()));
+        let loader = Arc::new(ClassLoader::open(std::path::Path::new("."), arena).unwrap());
+        let first = loader.alloc_type_array(TypeArrayOop::Byte(vec![1]));
+        let shared = loader.alloc_type_array(TypeArrayOop::Byte(vec![2]));
+        let earlier = register_frame_roots(
+            &loader,
+            vec![Value::PrimitiveArray(first), Value::PrimitiveArray(shared), Value::Object(usize::MAX)],
+        )
+        .unwrap();
+        let later = register_frame_roots(&loader, vec![Value::PrimitiveArray(shared)]).unwrap();
+
+        collect_mark_sweep(&loader, &[], 2).unwrap();
+        assert_eq!(loader.arrays.borrow()[first].len(), 1);
+        drop(earlier);
+        collect_mark_sweep(&loader, &[], 1).unwrap();
+        assert_eq!(loader.arrays.borrow()[first].len(), 0);
+        assert_eq!(loader.arrays.borrow()[shared].len(), 1);
+        drop(later);
+        collect_mark_sweep(&loader, &[], 1).unwrap();
+        assert_eq!(loader.arrays.borrow()[shared].len(), 0);
     }
 
     /// The VM pending-reference list is a GC root: a discovered

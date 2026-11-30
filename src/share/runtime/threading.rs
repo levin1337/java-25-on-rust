@@ -245,8 +245,12 @@ pub fn current_thread_handle(_loader: &ClassLoader<'_>) -> Option<usize> {
 /// spawns a dedicated OS thread that runs `Thread.run()`. Falls back to the
 /// cooperative queue when no shared loader is installed (unit tests).
 pub fn register(loader: &ClassLoader<'_>, handle: usize) -> io::Result<u64> {
-    let tid = loader.next_java_tid.get();
-    loader.next_java_tid.set(tid + 1);
+    let tid = {
+        let mut next = loader.next_java_tid.borrow_mut();
+        let tid = *next;
+        *next += 1;
+        tid
+    };
     loader
         .java_threads
         .borrow_mut()
@@ -278,24 +282,30 @@ fn spawn_os_thread(
     tid: u64,
 ) -> io::Result<()> {
     let out = crate::share::runtime::jvmOut::shared();
-    // Java threads run the same recursive interpreter as the main worker;
-    // they need a comparable stack (JVM25_STACK_MB, default 1 GiB).
-    let stack_mb: usize = std::env::var("JVM25_STACK_MB")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(128);
+    static stackSize: OnceLock<usize> = OnceLock::new();
+    let stackBytes = *stackSize.get_or_init(|| {
+        const mib: usize = 1024 * 1024;
+        std::env::var("JVM25_STACK_MB")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .and_then(|size| size.checked_mul(mib))
+            .unwrap_or(128 * mib)
+    });
+    let started = crate::share::prims::nativeLookup::profile_enabled().then(Instant::now);
     std::thread::Builder::new()
         .name(format!("java-lang-Thread-{tid}"))
-        .stack_size(stack_mb * 1024 * 1024)
+        .stack_size(stackBytes)
         .spawn(move || {
-            eprintln!("[jthread] start tid={tid} handle={handle}");
-            install_stack_bounds(stack_mb * 1024 * 1024);
+            install_stack_bounds(stackBytes);
             mark_java_thread(Some(handle), tid, Some(handle));
             {
                 let mut threads = loader.java_threads.borrow_mut();
                 if let Some(info) = threads.get_mut(&handle) {
                     info.state = ThreadState::Running;
                 }
+            }
+            if let Some(started) = started {
+                eprintln!("[jthread] ready {:?} tid={tid} handle={handle}", started.elapsed());
             }
             // A Rust panic inside Java execution must not skip `finish()`:
             // join() waiters would otherwise block forever.
@@ -428,7 +438,6 @@ pub fn finish(loader: &ClassLoader<'_>, handle: usize) {
             }
         }
     }
-    eprintln!("[finish] status done handle={handle}");
     // JLS: a terminating thread releases every monitor it still owns —
     // essential when `run()` died via panic/exception mid-`synchronized`.
     let tid = loader.java_threads.borrow().get(&handle).map(|info| info.tid);
@@ -445,7 +454,6 @@ pub fn finish(loader: &ClassLoader<'_>, handle: usize) {
     if let Some(monitor) = monitor {
         monitor.force_notify_all();
     }
-    eprintln!("[finish] exit handle={handle}");
 }
 
 /// JDK infrastructure daemon threads that must not run: they loop forever

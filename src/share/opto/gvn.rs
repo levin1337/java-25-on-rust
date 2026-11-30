@@ -7,7 +7,7 @@
  * graph compaction (Compile::renumber_live analog).
  */
 
-use super::node::{CmpCondition, Node, NodeId, Opcode, NONE};
+use super::node::{CmpCondition, Node, NodeId, Opcode, Type, NONE};
 use std::collections::HashMap;
 
 pub struct PhaseGVN {
@@ -37,6 +37,42 @@ impl PhaseGVN {
 
     pub fn node_count(&self) -> usize {
         self.nodes.len()
+    }
+
+    pub(super) fn valueTypes(&self, parameterType: impl Fn(usize) -> Type) -> Vec<Type> {
+        let mut types: Vec<_> = self
+            .nodes
+            .iter()
+            .map(|node| match node.op {
+                Opcode::Parm(slot) => parameterType(slot as usize),
+                Opcode::IfException => Type::Ref,
+                _ => node.ty,
+            })
+            .collect();
+        let mut phiUsers = HashMap::<NodeId, Vec<NodeId>>::new();
+        let mut worklist = Vec::new();
+        for phi in self.nodes.iter().filter(|node| node.op == Opcode::Phi) {
+            let values = &phi.inputs[..phi.inputs.len().saturating_sub(1)];
+            for &input in values.iter().filter(|&&input| input != NONE) {
+                if matches!(types[input], Type::Float | Type::Double | Type::Long | Type::Ref) {
+                    types[phi.id] = types[input];
+                    worklist.push(phi.id);
+                    break;
+                }
+                if self.node(input).op == Opcode::Phi {
+                    phiUsers.entry(input).or_default().push(phi.id);
+                }
+            }
+        }
+        while let Some(input) = worklist.pop() {
+            for phi in phiUsers.remove(&input).into_iter().flatten() {
+                if types[phi] == Type::None {
+                    types[phi] = types[input];
+                    worklist.push(phi);
+                }
+            }
+        }
+        types
     }
 
     pub fn con_i(&mut self, value: i32) -> NodeId {
@@ -778,6 +814,34 @@ impl PhaseGVN {
             _ => return None,
         };
         Some(self.transform(Opcode::ConD(r.to_bits()), vec![]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn valueTypesFollowCyclicPhis() {
+        let mut gvn = PhaseGVN::new();
+        let region = gvn.alloc(Opcode::Region, vec![]);
+        let integer = gvn.con_i(0);
+        let cycle = gvn.alloc(Opcode::Phi, vec![integer, NONE, NONE, region]);
+        gvn.node_mut(cycle).inputs[1..3].fill(cycle);
+
+        let double = gvn.alloc(Opcode::Parm(0), vec![]);
+        let first = gvn.alloc(Opcode::Phi, vec![NONE, region]);
+        let last = (0..64).fold(first, |previous, _| {
+            let next = gvn.alloc(Opcode::Phi, vec![NONE, region]);
+            gvn.node_mut(previous).inputs[0] = next;
+            next
+        });
+        gvn.node_mut(last).inputs = vec![first, double, region];
+
+        let types = gvn.valueTypes(|_| Type::Double);
+        assert_eq!(types[cycle], Type::None);
+        assert_eq!(types[first], Type::Double);
+        assert_eq!(types[last], Type::Double);
     }
 }
 

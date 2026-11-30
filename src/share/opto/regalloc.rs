@@ -45,6 +45,7 @@ impl Loc {
 pub struct Allocation {
     /// Machine location for every materialized value node.
     pub loc: HashMap<NodeId, Loc>,
+    pub(super) valueTypes: Vec<Type>,
     /// Number of JVM parameter slots reserved at the bottom of the frame.
     pub param_slots: usize,
     /// Number of spill slots after the parameter area.
@@ -81,30 +82,6 @@ const XMM_POOL: [XMMRegister; 7] = [
 /// Trailing frame slots for operand staging and phi parallel copies.
 pub const TEMP_SLOTS: usize = 8;
 
-fn is_xmm_value(gvn: &PhaseGVN, node: NodeId) -> bool {
-    is_xmm_value_deep(gvn, node, 0)
-}
-
-fn is_xmm_value_deep(gvn: &PhaseGVN, node: NodeId, depth: u8) -> bool {
-    let n = gvn.node(node);
-    if matches!(n.op, Opcode::Phi) {
-        // Phi carries no static type; its kind is that of its value
-        // inputs (all but the trailing Region control).  Depth cap
-        // keeps phi cycles terminating.
-        if depth >= 32 {
-            return false;
-        }
-        let values = &n.inputs[..n.inputs.len().saturating_sub(1)];
-        return values
-            .iter()
-            .any(|&i| i != NONE && is_xmm_value_deep(gvn, i, depth + 1));
-    }
-    match n.op {
-        Opcode::ConF(_) | Opcode::ConD(_) | Opcode::LoadF | Opcode::LoadD => true,
-        _ => matches!(n.ty, Type::Float | Type::Double),
-    }
-}
-
 fn block_rpo(blocks: &[super::scheduler::Block], id: usize) -> usize {
     blocks[id].rpo
 }
@@ -127,14 +104,23 @@ impl<'a> RegisterAllocator<'a> {
     }
 
     pub fn allocate(&self, param_slots: usize) -> Result<Allocation, String> {
+        self.allocateWithTypes(param_slots, self.gvn.valueTypes(|_| Type::Any))
+    }
+
+    pub(super) fn allocateWithTypes(
+        &self,
+        param_slots: usize,
+        valueTypes: Vec<Type>,
+    ) -> Result<Allocation, String> {
         let use_def = self.compute_use_def()?;
         let live = self.compute_liveness(&use_def);
         let vregs = self.collect_vregs(&use_def);
-        let (loc, spill_count) = self.linear_scan(&vregs, &use_def, &live)?;
+        let (loc, spill_count) = self.linear_scan(&vregs, &use_def, &live, &valueTypes)?;
         let saved_regs = Self::saved_regs(&loc);
         let frame_size = Self::frame_size(param_slots, spill_count, saved_regs.len());
         Ok(Allocation {
             loc,
+            valueTypes,
             param_slots,
             spill_count,
             saved_regs,
@@ -335,6 +321,7 @@ impl<'a> RegisterAllocator<'a> {
         vregs: &[NodeId],
         use_def: &HashMap<usize, (HashSet<NodeId>, HashSet<NodeId>)>,
         live: &HashMap<usize, (HashSet<NodeId>, HashSet<NodeId>)>,
+        valueTypes: &[Type],
     ) -> Result<(HashMap<NodeId, Loc>, usize), String> {
         let mut intervals: Vec<(NodeId, usize, usize, bool)> = Vec::with_capacity(vregs.len());
         for &v in vregs {
@@ -347,7 +334,7 @@ impl<'a> RegisterAllocator<'a> {
             if end < start {
                 end = start;
             }
-            intervals.push((v, start, end, is_xmm_value(self.gvn, v)));
+            intervals.push((v, start, end, matches!(valueTypes[v], Type::Float | Type::Double)));
         }
         intervals.sort_by_key(|&(_, s, e, _)| (s, e));
 

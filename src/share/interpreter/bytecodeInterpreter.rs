@@ -128,6 +128,8 @@ struct InterpreterFlags {
     traceBlocking: bool,
     traceCalls: bool,
     traceCompile: bool,
+    traceJitDispatch: bool,
+    traceField: bool,
     noJit: bool,
     debugField: bool,
     traceStackOverflow: bool,
@@ -148,6 +150,8 @@ fn interpreterFlags() -> &'static InterpreterFlags {
             traceBlocking: enabled("JVM25_BLOCKTRACE"),
             traceCalls: enabled("JVM25_TRACE_CALLS"),
             traceCompile: enabled("JVM25_TRACE_COMPILE"),
+            traceJitDispatch: enabled("JVM25_JIT_DEBUG"),
+            traceField: enabled("JVM25_TRACE_FIELD"),
             noJit: enabled("JVM25_NO_JIT"),
             debugField: enabled("JVM25_DEBUG_FIELD"),
             traceStackOverflow: enabled("JVM25_SOE"),
@@ -403,7 +407,7 @@ pub(crate) struct Frame<'a> {
     monitors: Vec<u64>,
     /// Set when an OSR-compiled nmethod ran the method to completion;
     /// the execute loop returns this value as the method result.
-    osr_result: Option<Value<'a>>,
+    osr_result: Option<Option<Value<'a>>>,
     /// Raw pointer/length to the declaring class's constant pool, used by
     /// `stackWalkInfo` to resolve LineNumberTable entries. The `InstanceKlass`
     /// `Arc` owning the `ClassFile` (and thus this `Vec`'s buffer) is kept
@@ -594,8 +598,8 @@ impl<'a> Frame<'a> {
                         &self.locals,
                         &self.stack,
                     ) {
-                        Some(crate::share::jitruntime::CompiledResult::Value(v)) => {
-                            self.osr_result = Some(v.unwrap_or(Value::Null));
+                        Some(crate::share::jitruntime::CompiledResult::Value(value)) => {
+                            self.osr_result = Some(value);
                         }
                         Some(crate::share::jitruntime::CompiledResult::Thrown(h)) => {
                             return Err(Error::other(JavaThrowable(h)));
@@ -1116,7 +1120,7 @@ pub fn execute_labeled<'a>(
             compiled_addr = 0;
         }
     }
-    if compiled_addr != 0 && std::env::var_os("JVM25_JIT_DEBUG").is_some() {
+    if compiled_addr != 0 && interpreterFlags().traceJitDispatch {
         eprintln!(
             "[jit-dispatch] {}.{}{} key={code_key:#x} -> {compiled_addr:#x}",
             String::from_utf8_lossy(owner),
@@ -1376,8 +1380,8 @@ fn executeFrame<'a>(
                 }
             }
             Ok(Step::Continue) => {
-                if let Some(v) = frame.osr_result.take() {
-                    return Ok(Some(v));
+                if let Some(value) = frame.osr_result.take() {
+                    return Ok(value);
                 }
             }
             Ok(Step::Return(value)) => {
@@ -2570,7 +2574,7 @@ fn step<'a>(
                 let index = match ownerKlass.instanceField(name, descriptor) {
                     Ok(index) => index,
                     Err(error) => {
-                        if env_flag("JVM25_TRACE_FIELD") {
+                        if interpreterFlags().traceField {
                             eprintln!(
                                 "[field-miss] owner={} name={} desc={} obj_klass={} in {}.{} pc={}",
                                 String::from_utf8_lossy(owner),

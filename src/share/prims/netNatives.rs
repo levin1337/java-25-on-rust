@@ -2368,7 +2368,7 @@ fn async_dispatch<'a>(
         b"sun/nio/ch/WindowsAsynchronousFileChannelImpl" => {
             match (name, descriptor) {
                 (b"initIDs", b"()V") => Ok(Some(Value::Null)),
-                (b"readFile", b"(JIJJ)I") | (b"writeFile", b"(JIJJ)I") => {
+                (b"readFile", b"(JJIJJ)I") | (b"writeFile", b"(JJIJJ)I") => {
                     let handle = long_arg(arg(0));
                     let address = match arg(1) {
                         Value::Long(v) => v,

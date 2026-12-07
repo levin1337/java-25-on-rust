@@ -59,6 +59,7 @@ unsafe extern "system" {
     // gdi32
     fn GetDeviceCaps(hdc: *mut c_void, index: i32) -> i32;
     fn DeleteDC(hdc: *mut c_void) -> i32;
+    #[link_name = "ResetDCW"]
     fn ResetDC(hdc: *mut c_void, devmode: *const u8) -> *mut c_void;
 }
 

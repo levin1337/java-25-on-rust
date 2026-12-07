@@ -310,6 +310,8 @@ impl<'a> BytecodeGraphBuilder<'a> {
         b.build_exception_edges(method);
         if let Some(osr) = osr_spec {
             b.restrict_to_osr(method, osr, start);
+        } else if std::env::var_os("JVM25_NO_ENTRY_SEED").is_none() {
+            b.seed_method_entry(method, start);
         }
         for i in 0..b.blocks.len() {
             b.process_block(i, method, start);
@@ -753,6 +755,18 @@ impl<'a> BytecodeGraphBuilder<'a> {
         self.blocks = new_blocks;
         let entry = map[entry];
 
+        if std::env::var_os("JVM25_OSR_DEBUG").is_some() {
+            eprintln!(
+                "[osr-seed] {}.{}{} entry_bci={} max_locals={} kinds={:?} stack={:?}",
+                "?",
+                method.name,
+                "?",
+                osr.entry_bci,
+                method.max_locals,
+                osr.local_kinds,
+                osr.stack_kinds,
+            );
+        }
         // Seed frame: locals come from buffer slots [0, max_locals),
         // stack values from [max_locals, max_locals + depth).
         let mut locals = Vec::with_capacity(method.max_locals);
@@ -777,6 +791,36 @@ impl<'a> BytecodeGraphBuilder<'a> {
                 mem: start,
                 locals,
                 stack,
+            },
+        );
+    }
+
+    /// Injects the implicit method-entry edge into the block containing
+    /// bci 0.  When a backward branch targets bci 0 the entry block is
+    /// also a loop header; without this edge its only region input would
+    /// be the backedge and the Start control would be orphaned (the
+    /// scheduler then sees a single dead block and emits a ud2 body).
+    fn seed_method_entry(&mut self, method: &MethodCode, start: NodeId) {
+        let Some(entry) = self.blocks.iter().position(|b| b.start == 0) else {
+            return;
+        };
+        let mut locals = Vec::with_capacity(method.max_locals);
+        for i in 0..method.max_locals {
+            if i < method.param_slots {
+                locals.push(self.gvn.alloc(Opcode::Parm(i as u16), vec![]));
+            } else {
+                locals.push(self.zero);
+            }
+        }
+        let slot = self.blocks[entry].preds.len();
+        self.blocks[entry].preds.push(PredRef::Normal);
+        self.delivered.insert(
+            (entry, slot),
+            EdgeInfo {
+                ctrl: start,
+                mem: start,
+                locals,
+                stack: Vec::new(),
             },
         );
     }
@@ -2208,7 +2252,9 @@ pub fn leak_stub_site(site: &SiteInfo) -> u64 {
         desc: leak_bytes(site.desc.as_bytes()),
         desc_len: site.desc.len(),
     }));
-    leaked as *const crate::share::c1::c1_LIR::StubSite as u64
+    let ptr = leaked as *const crate::share::c1::c1_LIR::StubSite as u64;
+    crate::share::c1::c1_LIR::register_stub_site(ptr);
+    ptr
 }
 
 pub fn kind_from_desc(desc: &str) -> Option<FieldKind> {

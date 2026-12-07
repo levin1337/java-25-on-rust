@@ -911,11 +911,8 @@ fn invokeInstanceInner<'a>(
             None
         }
         (b"java/lang/Thread", b"getStackTrace0", b"()[Ljava/lang/StackTraceElement;") => {
-            let component = loader
-                .storage
-                .alloc_slice_copy(b"java/lang/StackTraceElement");
-            let array =
-                crate::share::oops::objArrayOop::ObjArrayOop::withComponent(0, component)?;
+            let frames = super::stackwalk::StackWalk::currentFrames(loader);
+            let array = stack_trace_element_array(loader, &frames)?;
             Some(Value::ObjectArray(loader.alloc_obj_array(array)))
         }
         _ if owner.starts_with(b"java/lang/ref/")
@@ -954,12 +951,9 @@ fn invokeInstanceInner<'a>(
             }
             None
         }
-        // FinalReference inactive accessors: same `referent` slot as
-        // Reference.get/clear, used by FinalizerThread after the GC has
-        // already decided the referent is unreachable.
-        _ if owner.starts_with(b"java/lang/ref/")
-            && name == b"getFromInactiveFinalReference"
-            && descriptor == b"()Ljava/lang/Object;" =>
+        _ if descriptor == b"()Ljava/lang/Object;"
+            && ((owner == b"java/lang/ref/Reference" && name == b"get0")
+                || (owner.starts_with(b"java/lang/ref/") && name == b"getFromInactiveFinalReference")) =>
         {
             let receiver = arguments.first().copied().unwrap_or(Value::Null);
             let value = match receiver {
@@ -1026,14 +1020,15 @@ fn invokeInstanceInner<'a>(
             } else {
                 format!("lib{name}.so")
             };
-            let builtin = java_home.as_deref().is_some_and(|home| {
-                ["lib", "bin"].iter().any(|sub| {
-                    std::path::Path::new(home)
-                        .join(sub)
-                        .join(&file_name)
-                        .is_file()
-                })
-            });
+            let builtin = (super::ffiNatives::HAS_FALLBACK_LINKER && name == "fallbackLinker")
+                || java_home.as_deref().is_some_and(|home| {
+                    ["lib", "bin"].iter().any(|sub| {
+                        std::path::Path::new(home)
+                            .join(sub)
+                            .join(&file_name)
+                            .is_file()
+                    })
+                });
             if std::env::var_os("JVM25_TRACE_NATIVE").is_some() {
                 eprintln!("[loadLibrary0] name={name} file={file_name} home={java_home:?} builtin={builtin}");
             }
@@ -1170,27 +1165,17 @@ pub(crate) fn set_instance_field<'a>(
     Ok(())
 }
 
-/// Implements `Throwable.fillInStackTrace(int)`: snapshots the current Java
-/// call stack (innermost first, skipping `java.lang.Throwable` frames) into a
-/// `StackTraceElement[]` stored in the throwable's `stackTrace` field.
-fn fill_in_stack_trace<'a>(
+/// Materializes interpreter frames into a `StackTraceElement[]`
+/// (`java/lang/StackTraceElement` component array). Shared by
+/// `Throwable.fillInStackTrace`, `Thread.getStackTrace0` and
+/// `Thread.dumpThreads`.
+fn stack_trace_element_array<'a>(
     loader: &crate::share::classfile::classLoader::ClassLoader<'a>,
-    receiver: crate::share::interpreter::bytecodeInterpreter::Value<'a>,
-) -> io::Result<()> {
+    frames: &[super::stackwalk::StackFrameInfo],
+) -> io::Result<crate::share::oops::objArrayOop::ObjArrayOop<'a>> {
     use crate::share::interpreter::bytecodeInterpreter::Value;
     use crate::share::oops::objArrayOop::ObjArrayOop;
 
-    let Value::Object(handle) = receiver else {
-        return Err(io::Error::other("Invalid Throwable receiver"));
-    };
-    let frames = super::stackwalk::StackWalk::currentFrames(loader);
-    if std::env::var_os("JVM25_TRACE_NATIVE").is_some() {
-        eprintln!(
-            "[fillInStackTrace] frames={} site={}",
-            frames.len(),
-            crate::share::interpreter::bytecodeInterpreter::current_frame_site()
-        );
-    }
     let component = loader
         .storage
         .alloc_slice_copy(b"java/lang/StackTraceElement");
@@ -1287,6 +1272,31 @@ fn fill_in_stack_trace<'a>(
         count += 1;
     }
     array.elements.truncate(count);
+    Ok(array)
+}
+
+/// Implements `Throwable.fillInStackTrace(int)`: snapshots the current Java
+/// call stack (innermost first, skipping `java.lang.Throwable` frames) into a
+/// `StackTraceElement[]` stored in the throwable's `stackTrace` field.
+fn fill_in_stack_trace<'a>(
+    loader: &crate::share::classfile::classLoader::ClassLoader<'a>,
+    receiver: crate::share::interpreter::bytecodeInterpreter::Value<'a>,
+) -> io::Result<()> {
+    use crate::share::interpreter::bytecodeInterpreter::Value;
+
+    let Value::Object(handle) = receiver else {
+        return Err(io::Error::other("Invalid Throwable receiver"));
+    };
+    let frames = super::stackwalk::StackWalk::currentFrames(loader);
+    if std::env::var_os("JVM25_TRACE_NATIVE").is_some() {
+        eprintln!(
+            "[fillInStackTrace] frames={} site={}",
+            frames.len(),
+            crate::share::interpreter::bytecodeInterpreter::current_frame_site()
+        );
+    }
+    let array = stack_trace_element_array(loader, &frames)?;
+    let count = array.elements.len() as i32;
     // HotSpot protocol: the native stores the raw backtrace object plus a
     // depth; the Java wrapper marks `stackTrace` as UNASSIGNED_STACK and
     // `getOurStackTrace` materializes elements lazily through
@@ -1300,7 +1310,7 @@ fn fill_in_stack_trace<'a>(
         b"Ljava/lang/Object;",
         Value::ObjectArray(array_handle),
     )?;
-    set_instance_field(loader, handle, b"depth", b"I", Value::Int(count as i32))
+    set_instance_field(loader, handle, b"depth", b"I", Value::Int(count))
 }
 
 /// Implements `StackTraceElement.initStackTraceElements(elements, backtrace,
@@ -2038,6 +2048,9 @@ fn invokeStaticInner<'a>(
                 .first()
                 .and_then(|value| super::stringNatives::string(loader, *value).ok().flatten())
                 .and_then(|file| {
+                    if super::ffiNatives::HAS_FALLBACK_LINKER && file == "fallbackLinker.dll" {
+                        return Some(file.into_owned());
+                    }
                     let home = loader
                         .systemProperties
                         .borrow()
@@ -2242,10 +2255,31 @@ fn invokeStaticInner<'a>(
         (b"java/lang/invoke/LambdaProxyClassArchive", b"findFromArchive", _) => {
             Some(Some(Value::Null))
         }
-        (b"jdk/internal/loader/RawNativeLibraries", b"load0", _) => {
-            Some(Some(Value::Int(0)))
+        (b"jdk/internal/loader/RawNativeLibraries", b"load0", b"(Ljdk/internal/loader/RawNativeLibraries$RawNativeLibraryImpl;Ljava/lang/String;)Z") => {
+            let [Value::Object(instance), path] = arguments else {
+                return Err(io::Error::other("Invalid raw library arguments"));
+            };
+            let Some(path) = super::stringNatives::string(loader, *path)? else {
+                return Ok(Some(Some(Value::Int(0))));
+            };
+            let libraries = super::nativeLibraries::NativeLibraries::global();
+            let Ok(handle) = libraries.load_raw(std::path::Path::new(path.as_ref())) else {
+                return Ok(Some(Some(Value::Int(0))));
+            };
+            if let Err(error) =
+                set_instance_field(loader, *instance, b"handle", b"J", Value::Long(handle as i64))
+            {
+                libraries.unload_raw(handle);
+                return Err(error);
+            }
+            Some(Some(Value::Int(1)))
         }
-        (b"jdk/internal/loader/RawNativeLibraries", b"unload0", _) => Some(None),
+        (b"jdk/internal/loader/RawNativeLibraries", b"unload0", b"(Ljava/lang/String;J)V") => {
+            if let Some(Value::Long(handle)) = arguments.get(1) {
+                super::nativeLibraries::NativeLibraries::global().unload_raw(*handle as usize);
+            }
+            Some(None)
+        }
         (b"java/lang/ref/Finalizer", b"isFinalizationEnabled", b"()Z") => {
             Some(Some(Value::Int(1)))
         }
@@ -2396,9 +2430,6 @@ fn invokeStaticInner<'a>(
         (b"jdk/internal/vm/ForeignLinkerSupport", b"isSupported0", b"()Z") => {
             Some(Some(Value::Int(0)))
         }
-        (b"jdk/internal/foreign/abi/fallback/LibFallback", b"init", b"()Z") => {
-            Some(Some(Value::Int(0)))
-        }
         (b"jdk/internal/vm/Continuation", b"doYield", b"()I")
         | (b"jdk/internal/vm/Continuation", b"enterSpecial", b"(Ljdk/internal/vm/Continuation;ZZ)V")
         | (b"jdk/internal/vm/Continuation", b"isPinned0", b"(Ljdk/internal/vm/ContinuationScope;)I")
@@ -2545,12 +2576,75 @@ fn invokeStaticInner<'a>(
             b"dumpThreads",
             b"([Ljava/lang/Thread;)[[Ljava/lang/StackTraceElement;",
         ) => {
-            let component = loader
+            // HotSpot `JVM_DumpThreads`: one `StackTraceElement[]` row per
+            // requested thread (all live threads when the argument is null).
+            // Our frame registry is thread-local, so only the calling
+            // thread's row carries real frames; other rows are empty
+            // arrays — matching arity keeps `Thread.getAllStackTraces`
+            // from indexing past the result.
+            let threads_arg = arguments.first().copied().unwrap_or(Value::Null);
+            let mut handles: Vec<usize> = match threads_arg {
+                Value::ObjectArray(array_handle) => loader
+                    .obj_arrays
+                    .borrow()
+                    .get(array_handle)
+                    .map(|array| {
+                        array
+                            .elements
+                            .iter()
+                            .filter_map(|value| match value {
+                                Value::Object(handle) => Some(*handle),
+                                _ => None,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                _ => loader
+                    .java_threads
+                    .borrow()
+                    .iter()
+                    .filter(|(_, info)| {
+                        info.state != crate::share::runtime::threading::ThreadState::Finished
+                    })
+                    .map(|(&handle, _)| handle)
+                    .collect(),
+            };
+            if let Ok(current) = current_thread(loader)
+                && let Value::Object(handle) = current
+                && !handles.contains(&handle)
+            {
+                handles.push(handle);
+            }
+            let current_handle = match current_thread(loader) {
+                Ok(Value::Object(handle)) => Some(handle),
+                _ => None,
+            };
+            let ste_component = loader
+                .storage
+                .alloc_slice_copy(b"java/lang/StackTraceElement");
+            let row_component = loader
                 .storage
                 .alloc_slice_copy(b"[Ljava/lang/StackTraceElement;");
-            let array =
-                crate::share::oops::objArrayOop::ObjArrayOop::withComponent(0, component).unwrap();
-            Some(Some(Value::ObjectArray(loader.alloc_obj_array(array))))
+            let mut outer =
+                crate::share::oops::objArrayOop::ObjArrayOop::withComponent(
+                    handles.len() as i32,
+                    row_component,
+                )?;
+            let empty_inner =
+                crate::share::oops::objArrayOop::ObjArrayOop::withComponent(0, ste_component)?;
+            let empty_value = Value::ObjectArray(loader.alloc_obj_array(empty_inner));
+            let frames = super::stackwalk::StackWalk::currentFrames(loader);
+            let own_trace = stack_trace_element_array(loader, &frames)
+                .ok()
+                .map(|array| Value::ObjectArray(loader.alloc_obj_array(array)));
+            for (slot, handle) in outer.elements.iter_mut().zip(handles) {
+                *slot = if Some(handle) == current_handle {
+                    own_trace.unwrap_or(empty_value)
+                } else {
+                    empty_value
+                };
+            }
+            Some(Some(Value::ObjectArray(loader.alloc_obj_array(outer))))
         }
         (b"java/lang/System", b"identityHashCode", b"(Ljava/lang/Object;)I") => arguments
             .first()

@@ -29,6 +29,12 @@ fn os_tid() -> u64 {
     OS_TID.with(|t| *t)
 }
 
+/// Public accessor so the watchdog can correlate `[block]`/`[share-longhold]`
+/// holder ids with per-thread debug info.
+pub fn os_tid_pub() -> u64 {
+    os_tid()
+}
+
 fn traceBlocking() -> bool {
     static traceBlocking: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *traceBlocking.get_or_init(|| std::env::var_os("JVM25_BLOCKTRACE").is_some())
@@ -56,6 +62,17 @@ pub struct Share<T> {
     /// Leaked `Backtrace` captured at the last 0->1 borrow when
     /// `JVM25_SHARE_TRACE` is set; printed by `borrow_mut` conflicts.
     holder_bt: AtomicUsize,
+    /// Monotonic millis when the current holder acquired the mutex;
+    /// used by the contended-path diagnostic to flag long holds.
+    acquired_at: AtomicU64,
+    /// Set once the long-hold diagnostic has fired for this hold.
+    long_hold_reported: AtomicU64,
+}
+
+fn mono_millis() -> u64 {
+    static START: std::sync::LazyLock<std::time::Instant> =
+        std::sync::LazyLock::new(std::time::Instant::now);
+    START.elapsed().as_millis() as u64
 }
 
 impl<T> Share<T> {
@@ -68,12 +85,16 @@ impl<T> Share<T> {
             holder: AtomicU64::new(0),
             holder_site: AtomicUsize::new(0),
             holder_bt: AtomicUsize::new(0),
+            acquired_at: AtomicU64::new(0),
+            long_hold_reported: AtomicU64::new(0),
         }
     }
 
     #[track_caller]
     fn mark_holder(&self) {
         self.holder.store(os_tid(), Ordering::Relaxed);
+        self.acquired_at.store(mono_millis(), Ordering::Relaxed);
+        self.long_hold_reported.store(0, Ordering::Relaxed);
         self.holder_site
             .store(std::panic::Location::caller() as *const _ as usize, Ordering::Relaxed);
         if traceShare()
@@ -96,17 +117,47 @@ impl<T> Share<T> {
         format!(" at {loc}")
     }
 
+    /// Prints a one-shot diagnostic when the current mutex hold exceeds
+    /// 10s — identifies the thread/site responsible for a wedged `Share`.
+    fn report_long_hold(&self) {
+        if !traceBlocking() {
+            return;
+        }
+        let acquired = self.acquired_at.load(Ordering::Relaxed);
+        if acquired == 0 || mono_millis().saturating_sub(acquired) < 10_000 {
+            return;
+        }
+        if self
+            .long_hold_reported
+            .compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        eprintln!(
+            "[share-longhold] share={:p}<{}> held={}ms by os_tid={} site={} holder_bt={}",
+            self,
+            std::any::type_name::<T>(),
+            mono_millis().saturating_sub(acquired),
+            self.holder.load(Ordering::Relaxed),
+            self.holder_desc(),
+            self.holder_bt.load(Ordering::Relaxed),
+        );
+    }
+
     #[track_caller]
     pub fn borrow(&self) -> ShareRef<'_, T> {
         let guard = match self.inner.try_lock() {
             Some(guard) => guard,
             None => {
+                self.report_long_hold();
                 if traceBlocking() {
                     eprintln!(
-                        "[block] share-borrow-wait tid={} holder={} share={:p}{} frame={}",
+                        "[block] share-borrow-wait tid={} holder={} share={:p}<{}>{} frame={}",
                         os_tid(),
                         self.holder.load(Ordering::Relaxed),
                         self,
+                        std::any::type_name::<T>(),
                         self.holder_desc(),
                         crate::share::interpreter::bytecodeInterpreter::current_frame()
                     );
@@ -122,8 +173,13 @@ impl<T> Share<T> {
         if guard.borrows.get() < 0 {
             panic!("already mutably borrowed");
         }
+        // Record the holder unconditionally: `mark_holder` only fires on
+        // the 0->1 transition, so a mutex held forever by a thread whose
+        // borrow count never returned to zero would otherwise report
+        // holder=0 and hide the culprit.
+        self.mark_holder();
         if guard.borrows.get() == 0 {
-            self.mark_holder();
+            // (site tracking only needed once, but harmless to repeat)
         }
         guard.borrows.set(guard.borrows.get() + 1);
         // SAFETY: the mutex is held for the guard's lifetime, so no other
@@ -142,12 +198,14 @@ impl<T> Share<T> {
         let guard = match self.inner.try_lock() {
             Some(guard) => guard,
             None => {
+                self.report_long_hold();
                 if traceBlocking() {
                     eprintln!(
-                        "[block] share-borrowmut-wait tid={} holder={} share={:p}{} frame={}",
+                        "[block] share-borrowmut-wait tid={} holder={} share={:p}<{}>{} frame={}",
                         os_tid(),
                         self.holder.load(Ordering::Relaxed),
                         self,
+                        std::any::type_name::<T>(),
                         self.holder_desc(),
                         crate::share::interpreter::bytecodeInterpreter::current_frame()
                     );
@@ -201,9 +259,7 @@ impl<T> Share<T> {
         if guard.borrows.get() < 0 {
             return None;
         }
-        if guard.borrows.get() == 0 {
-            self.mark_holder();
-        }
+        self.mark_holder();
         guard.borrows.set(guard.borrows.get() + 1);
         let ptr = unsafe { &*guard.value.get() } as *const T;
         Some(ShareRef {

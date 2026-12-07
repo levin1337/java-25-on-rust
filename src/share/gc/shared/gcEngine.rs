@@ -35,7 +35,9 @@ pub fn heap_gc_mode() -> HeapGcMode {
                 _ => continue,
             });
         }
-        mode.unwrap_or(HeapGcMode::SerialMarkSweep)
+        // Server-class ergonomics: ParallelGC is the throughput default.
+        // Serial stays available via -XX:+UseSerialGC / JVM25_GC=serial.
+        mode.unwrap_or(HeapGcMode::ParallelMarkSweep)
     })
 }
 

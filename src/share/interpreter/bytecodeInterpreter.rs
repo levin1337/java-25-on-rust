@@ -30,6 +30,29 @@ use std::sync::Arc;
 static BYTECODE_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static FRAME_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+// Publish one batch per safepoint interval, plus the remainder when the
+// interpreter leaves the frame. The dump mode still uses individual counts
+// so its cross-thread sampling cadence is unchanged.
+#[derive(Default)]
+struct PendingBytecodes(u64);
+
+impl PendingBytecodes {
+    fn publish(&mut self) {
+        if self.0 != 0 {
+            BYTECODE_COUNT.fetch_add(
+                std::mem::take(&mut self.0),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+    }
+}
+
+impl Drop for PendingBytecodes {
+    fn drop(&mut self) {
+        self.publish();
+    }
+}
+
 thread_local! {
     static CURRENT_FRAME: std::cell::RefCell<String> =
         const { std::cell::RefCell::new(String::new()) };
@@ -405,6 +428,10 @@ pub(crate) struct Frame<'a> {
     stackSlots: usize,
     owner: &'a [u8],
     monitors: Vec<u64>,
+    /// Call-site pcs whose native probe already missed: the native
+    /// table is static per (owner,name,desc), so a miss is permanent
+    /// for this frame and later executions skip the probe entirely.
+    native_miss: Vec<u32>,
     /// Set when an OSR-compiled nmethod ran the method to completion;
     /// the execute loop returns this value as the method result.
     osr_result: Option<Option<Value<'a>>>,
@@ -588,16 +615,35 @@ impl<'a> Frame<'a> {
                 );
                 if let Some(nm) = crate::share::code::codeCache::CodeCache::global()
                     .find_osr_nmethod_by_key(&method_key, target as i32)
+                {
+                    if interpreterFlags().traceCompile {
+                        eprintln!(
+                            "[osr-hit] {}.{}{} bci={} in_use={} entry={:#x}",
+                            owner_s, name_s, desc_s, target, nm.is_in_use(), nm.osr_entry_point()
+                        );
+                    }
+                }
+                if let Some(nm) = crate::share::code::codeCache::CodeCache::global()
+                    .find_osr_nmethod_by_key(&method_key, target as i32)
                     && nm.is_in_use()
                     && nm.osr_entry_point() != 0
                 {
-                    match crate::share::jitruntime::runtime::invoke_osr(
-                        nm.osr_entry_point(),
-                        self.code.descriptor,
-                        false,
-                        &self.locals,
-                        &self.stack,
-                    ) {
+                    {
+                        let r = crate::share::jitruntime::runtime::invoke_osr(
+                            nm.osr_entry_point(),
+                            self.code.descriptor,
+                            false,
+                            &self.locals,
+                            &self.stack,
+                        );
+                        if interpreterFlags().traceCompile {
+                            eprintln!("[osr-result] {:?}", r.as_ref().map(|v| match v {
+                                crate::share::jitruntime::CompiledResult::Value(_) => "Value",
+                                crate::share::jitruntime::CompiledResult::Thrown(_) => "Thrown",
+                                crate::share::jitruntime::CompiledResult::Deoptimize => "Deoptimize",
+                            }));
+                        }
+                        match r {
                         Some(crate::share::jitruntime::CompiledResult::Value(value)) => {
                             self.osr_result = Some(value);
                         }
@@ -605,6 +651,7 @@ impl<'a> Frame<'a> {
                             return Err(Error::other(JavaThrowable(h)));
                         }
                         _ => {}
+                        }
                     }
                 }
             }
@@ -1336,6 +1383,7 @@ fn executeFrame<'a>(
         locals,
         owner,
         monitors: Vec::new(),
+        native_miss: Vec::new(),
         osr_result: None,
         constants_ptr: klass.class.constants.as_ptr(),
         constants_len: klass.class.constants.len(),
@@ -1343,15 +1391,22 @@ fn executeFrame<'a>(
     let _registration = FrameRegistration::new(&frame);
     let mut safepoint_tick = 0u32;
     let dumpEnabled = interpreterFlags().dump;
+    let mut pending = PendingBytecodes::default();
     loop {
         safepoint_tick = safepoint_tick.wrapping_add(1);
-        let bytecodeCount = BYTECODE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dumpCount = if dumpEnabled {
+            BYTECODE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        } else {
+            pending.0 += 1;
+            0
+        };
         if safepoint_tick & 0x3ff == 0 {
+            pending.publish();
             crate::share::runtime::threading::schedule(loader, output, depth)?;
             crate::share::memory::heap::safepoint();
         }
-        if dumpEnabled && bytecodeCount & 0x3ff == 0 {
-            sampleThreadFrames(bytecodeCount);
+        if dumpEnabled && dumpCount & 0x3ff == 0 {
+            sampleThreadFrames(dumpCount);
         }
         if loader.gc_due() {
             loader.reset_allocations();
@@ -2563,11 +2618,21 @@ fn step<'a>(
                 ));
             };
             let field_result: io::Result<Option<Value>> = (|| {
-                let mut objects = loader.borrow_objects_mut();
-                let object = objects
-                    .get_mut(handle)
-                    .ok_or_else(|| Error::other("Invalid object reference"))?;
-                if !SystemDictionary::is_subclass_of(&object.klass, owner) {
+                // Receiver check under a brief shared borrow. Class loading
+                // and <clinit> must never run while the object store is
+                // borrowed: two threads holding opposite Share mutexes
+                // deadlock (objects -> load_lock vs load_lock -> objects).
+                let (receiver_ok, obj_klass) = {
+                    let objects = loader.borrow_objects();
+                    let Some(object) = objects.get(handle) else {
+                        return Err(Error::other("Invalid object reference"));
+                    };
+                    (
+                        SystemDictionary::is_subclass_of(&object.klass, owner),
+                        object.klass.clone(),
+                    )
+                };
+                if !receiver_ok {
                     return Err(Error::other("Unsupported field receiver class"));
                 }
                 let ownerKlass = loader.load(owner)?;
@@ -2580,7 +2645,7 @@ fn step<'a>(
                                 String::from_utf8_lossy(owner),
                                 String::from_utf8_lossy(name),
                                 String::from_utf8_lossy(descriptor),
-                                String::from_utf8_lossy(object.klass.class.name),
+                                String::from_utf8_lossy(obj_klass.class.name),
                                 String::from_utf8_lossy(frame.owner),
                                 String::from_utf8_lossy(frame.code.name),
                                 pc,
@@ -2589,10 +2654,14 @@ fn step<'a>(
                         return Err(error);
                     }
                 };
-                if index >= object.fields.len() {
-                    return Err(Error::other("Invalid instance field slot"));
-                }
                 if let Some(mut val) = value {
+                    let mut objects = loader.borrow_objects_mut();
+                    let object = objects
+                        .get_mut(handle)
+                        .ok_or_else(|| Error::other("Invalid object reference"))?;
+                    if index >= object.fields.len() {
+                        return Err(Error::other("Invalid instance field slot"));
+                    }
                     if !val.matchesLocal(signature::fieldKind(descriptor)?) {
                         return Err(Error::other("Invalid instance field value"));
                     }
@@ -2605,6 +2674,13 @@ fn step<'a>(
                     };
                     object.fields[index] = val;
                     return Ok(None);
+                }
+                let objects = loader.borrow_objects();
+                let object = objects
+                    .get(handle)
+                    .ok_or_else(|| Error::other("Invalid object reference"))?;
+                if index >= object.fields.len() {
+                    return Err(Error::other("Invalid instance field slot"));
                 }
                 if interpreterFlags().debugField
                     && name == b"value"
@@ -2666,7 +2742,18 @@ fn step<'a>(
                 return Ok(Step::Continue);
             }
             let (parameters, result) = signature::method(descriptor)?;
-            let count = parameters.count();
+            // Parse the descriptor once: collect parameter kinds into a
+            // stack array (params are capped at 255 anyway) instead of
+            // paying a second `signature::method` parse per call.
+            let mut param_kinds = [0u8; 256];
+            let mut count = 0usize;
+            for kind in parameters {
+                if count >= param_kinds.len() {
+                    return Err(Error::other("Too many method parameters"));
+                }
+                param_kinds[count] = kind?;
+                count += 1;
+            }
             let receiverSlots = usize::from(opcode != 0xb8);
             if count + receiverSlots > 255 {
                 return Err(Error::other("Too many method parameters"));
@@ -2689,11 +2776,11 @@ fn step<'a>(
                     ))
                 })?;
             let mut slots = receiverSlots;
-            for (kind, &val) in signature::method(descriptor)?
-                .0
+            for (&kind, &val) in param_kinds[..count]
+                .iter()
                 .zip(&frame.stack[start + receiverSlots..])
             {
-                if !val.matchesLocal(kind?) {
+                if !val.matchesLocal(kind) {
                     return Err(Error::other("Invalid method argument"));
                 }
                 slots += val.slots();
@@ -2832,27 +2919,34 @@ fn step<'a>(
                 return Ok(Step::Continue);
             }
             if opcode != 0xb8 {
-                let __t = std::time::Instant::now();
-                let result = crate::share::prims::nativeLookup::invokeInstance(
-                    loader,
-                    owner,
-                    name,
-                    descriptor,
-                    &frame.stack[start..],
-                    output,
-                    depth,
-                )?;
-                NATIVE_NANOS.fetch_add(
-                    __t.elapsed().as_nanos() as u64,
-                    std::sync::atomic::Ordering::Relaxed,
-                );
-                if let Some(result) = result {
-                    frame.stack.truncate(start);
-                    frame.stackSlots -= slots;
-                    if let Some(value) = result {
-                        frame.push(value)?;
+                let miss_pc = pc as u32;
+                if !frame.native_miss.contains(&miss_pc) {
+                    let started = crate::share::prims::nativeLookup::profile_enabled()
+                        .then(std::time::Instant::now);
+                    let result = crate::share::prims::nativeLookup::invokeInstance(
+                        loader,
+                        owner,
+                        name,
+                        descriptor,
+                        &frame.stack[start..],
+                        output,
+                        depth,
+                    )?;
+                    if let Some(started) = started {
+                        NATIVE_NANOS.fetch_add(
+                            started.elapsed().as_nanos() as u64,
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
                     }
-                    return Ok(Step::Continue);
+                    if let Some(result) = result {
+                        frame.stack.truncate(start);
+                        frame.stackSlots -= slots;
+                        if let Some(value) = result {
+                            frame.push(value)?;
+                        }
+                        return Ok(Step::Continue);
+                    }
+                    frame.native_miss.push(miss_pc);
                 }
             }
 
@@ -2914,6 +3008,11 @@ fn step<'a>(
                                 ));
                             }
                         }
+                        return Ok(Step::Continue);
+                    }
+                    if crate::share::prims::ffiNatives::HAS_FALLBACK_LINKER
+                        && mapped_name == "fallbackLinker.dll"
+                    {
                         return Ok(Step::Continue);
                     }
                     let builtin = java_home.as_deref().is_some_and(|home| {
@@ -3041,7 +3140,8 @@ fn step<'a>(
                     }
                     return Ok(Step::Continue);
                 }
-                let __t = std::time::Instant::now();
+                let started = crate::share::prims::nativeLookup::profile_enabled()
+                    .then(std::time::Instant::now);
                 let native_result = crate::share::prims::nativeLookup::invokeStatic(
                     loader,
                     owner,
@@ -3051,10 +3151,12 @@ fn step<'a>(
                     output,
                     depth,
                 )?;
-                NATIVE_NANOS.fetch_add(
-                    __t.elapsed().as_nanos() as u64,
-                    std::sync::atomic::Ordering::Relaxed,
-                );
+                if let Some(started) = started {
+                    NATIVE_NANOS.fetch_add(
+                        started.elapsed().as_nanos() as u64,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                }
                 if let Some(result) = native_result {
                     frame.stack.truncate(start);
                     frame.stackSlots -= slots;
@@ -3539,15 +3641,26 @@ fn step<'a>(
             )?;
 
             let (parameters, _result) = signature::method(descriptor)?;
-            let count = parameters.count();
+            let mut param_kinds = [0u8; 256];
+            let mut count = 0usize;
+            for kind in parameters {
+                if count >= param_kinds.len() {
+                    return Err(Error::other("Too many method parameters"));
+                }
+                param_kinds[count] = kind?;
+                count += 1;
+            }
             let start = frame
                 .stack
                 .len()
                 .checked_sub(count)
                 .ok_or_else(|| Error::other("Missing invokedynamic arguments"))?;
             let mut slots = 0;
-            for (kind, &val) in signature::method(descriptor)?.0.zip(&frame.stack[start..]) {
-                if !val.matchesLocal(kind?) {
+            for (&kind, &val) in param_kinds[..count]
+                .iter()
+                .zip(&frame.stack[start..])
+            {
+                if !val.matchesLocal(kind) {
                     return Err(Error::other("Invalid invokedynamic argument"));
                 }
                 slots += val.slots();

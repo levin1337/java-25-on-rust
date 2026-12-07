@@ -607,6 +607,10 @@ pub struct CodeCache {
     /// Generated call adapters (i2c/c2i/JNI) keyed by kind+signature.
     adapters: Mutex<AdapterHandlerTable>,
     sweeper_cycle: AtomicU64,
+    /// Total nmethods ever installed (regular + OSR); lock-free hint for
+    /// GC root scanning — when zero, no compiled frames can exist and the
+    /// native-stack tagged-root scan can be skipped entirely.
+    nmethods_installed: AtomicU64,
 }
 
 static GLOBAL_CODE_CACHE: OnceLock<CodeCache> = OnceLock::new();
@@ -646,6 +650,7 @@ impl CodeCache {
             nmethod_blobs: Mutex::new(HashMap::new()),
             adapters: Mutex::new(AdapterHandlerTable::new(non_nmethod_base)),
             sweeper_cycle: AtomicU64::new(0),
+            nmethods_installed: AtomicU64::new(0),
         }
     }
 
@@ -669,6 +674,7 @@ impl CodeCache {
             nmethod_blobs: Mutex::new(HashMap::new()),
             adapters: Mutex::new(AdapterHandlerTable::new(0x1000_0000)),
             sweeper_cycle: AtomicU64::new(0),
+            nmethods_installed: AtomicU64::new(0),
         }
     }
 
@@ -702,6 +708,7 @@ impl CodeCache {
     /// `osr_nmethods` keyed by (method_key, entry_bci).  Both are
     /// reachable through the pc index.
     pub fn add_nmethod(&self, nm: NMethod) {
+        self.nmethods_installed.fetch_add(1, Ordering::Relaxed);
         let key = Self::method_key(nm.method_holder(), nm.method_name(), nm.method_signature());
         self.pc_index
             .lock()
@@ -1110,6 +1117,13 @@ impl CodeCache {
 
     pub fn nmethods_count(&self) -> usize {
         self.nmethods.lock().unwrap().len()
+    }
+
+    /// Lock-free check: has any nmethod ever been installed?  When false,
+    /// no compiled frames exist and GC native-stack scans are skippable.
+    #[inline]
+    pub fn has_jit_code(&self) -> bool {
+        self.nmethods_installed.load(Ordering::Relaxed) != 0
     }
 
     pub fn osr_nmethods_count(&self) -> usize {

@@ -9,6 +9,8 @@ use crate::share::{
 };
 use std::io;
 
+pub(crate) const HAS_FALLBACK_LINKER: bool = cfg!(all(windows, target_arch = "x86_64"));
+
 fn invalid(message: &'static str) -> io::Error {
     io::Error::other(message)
 }
@@ -300,7 +302,6 @@ fn prep_cif_impl(
 // RCX/RDX/R8/R9 + XMM0-3, copies stack args and calls the target.
 // Frame (all u64):
 //   [0]  target fn ptr
-//   [8]  gp_count used implicitly; slots:
 //   [8]  rcx, [16] rdx, [24] r8, [32] r9
 //   [40] xmm0 bits, [48] xmm1, [56] xmm2, [64] xmm3
 //   [72] stack args ptr
@@ -327,8 +328,12 @@ jvm_ffi_call_win64:
     push r13
     push r14
     push r15
-    sub rsp, 40          # shadow space for callee + align
     mov rbx, rcx         # frame
+    mov r15, [rbx+80]    # stack arguments, rounded up to 16 bytes
+    add r15, 15
+    and r15, -16
+    add r15, 40          # shadow space and call alignment
+    sub rsp, r15
     # stack args: size at [rbx+80], data at [rbx+72]
     mov rax, [rbx+80]
     test rax, rax
@@ -357,7 +362,7 @@ jvm_ffi_call_win64:
     call rax
     mov [rbx+88], rax
     movq [rbx+96], xmm0
-    add rsp, 40
+    add rsp, r15
     pop r15
     pop r14
     pop r13
@@ -392,6 +397,9 @@ fn do_downcall(
     _heap_bases: &Value,
     _num_args: i32,
 ) -> io::Result<()> {
+    if cif_addr == 0 || fn_addr == 0 {
+        return Err(invalid("Null FFM call interface or target"));
+    }
     let (rtype_addr, atypes_addr, nargs, _nfixed) = load_cif(cif_addr)?;
     let nargs = nargs as usize;
 
@@ -411,75 +419,31 @@ fn do_downcall(
     // Assign argument locations.
     let mut gp: [u64; 4] = [0; 4];
     let mut xmm: [u64; 4] = [0; 4];
-    let mut gp_i = 0usize;
-    let mut xmm_i = 0usize;
     let mut stack_args: Vec<u64> = Vec::new();
-
-    let mut arg_index = 0usize;
-    let mut push_arg = |desc: &ArgDesc,
-                        slot_ptr: u64,
-                        gp: &mut [u64; 4],
-                        xmm: &mut [u64; 4],
-                        gp_i: &mut usize,
-                        xmm_i: &mut usize,
-                        stack_args: &mut Vec<u64>|
-     -> io::Result<()> {
-        match desc.kind {
-            Kind::Void => {}
-            Kind::Int { .. } => {
-                let val = if desc.kind == Kind::Mem {
-                    slot_ptr
-                } else {
-                    read_arg_bytes(slot_ptr, desc.size)?
-                };
-                if *gp_i < 4 {
-                    gp[*gp_i] = val;
-                    *gp_i += 1;
-                } else {
-                    stack_args.push(val);
-                }
-            }
-            Kind::Sse { .. } => {
-                let val = read_arg_bytes(slot_ptr, desc.size)?;
-                if *xmm_i < 4 {
-                    xmm[*xmm_i] = val;
-                    *xmm_i += 1;
-                } else {
-                    stack_args.push(val);
-                }
-            }
-            Kind::Mem => {
-                // Large/mixed aggregates are passed by reference.
-                if *gp_i < 4 {
-                    gp[*gp_i] = slot_ptr;
-                    *gp_i += 1;
-                } else {
-                    stack_args.push(slot_ptr);
-                }
-            }
-        }
-        Ok(())
-    };
 
     if ret_mem {
         // Hidden return pointer occupies the first GP slot.
         gp[0] = rvalue_addr;
-        gp_i = 1;
     }
 
-    for i in 0..nargs {
+    for (i, desc) in arg_ptrs.iter().enumerate() {
         let slot_ptr = read_u64(avalues_addr, (i * 8) as usize)?;
-        let _ = arg_index;
-        arg_index += 1;
-        push_arg(
-            &arg_ptrs[i],
-            slot_ptr,
-            &mut gp,
-            &mut xmm,
-            &mut gp_i,
-            &mut xmm_i,
-            &mut stack_args,
-        )?;
+        let value = match desc.kind {
+            Kind::Void => return Err(invalid("Void downcall argument")),
+            Kind::Mem => slot_ptr,
+            _ => read_arg_bytes(slot_ptr, desc.size)?,
+        };
+        // Win64 assigns GP and SSE registers by argument position. Copy
+        // floats into both registers to cover variadic calls in those slots.
+        let position = i + usize::from(ret_mem);
+        if position >= gp.len() {
+            stack_args.push(value);
+        } else {
+            gp[position] = value;
+            if matches!(desc.kind, Kind::Sse { .. }) {
+                xmm[position] = value;
+            }
+        }
     }
 
     let stack_bytes = (stack_args.len() * 8) as u64;
@@ -766,7 +730,7 @@ fn write_executable(_addr: u64, _data: &[u8]) -> io::Result<()> {
 pub(crate) fn dispatcher<'a>(
     loader: &ClassLoader<'a>,
     name: &[u8],
-    _descriptor: &[u8],
+    descriptor: &[u8],
     arguments: &[Value<'a>],
 ) -> io::Result<Option<Value<'a>>> {
     let long_arg = |i: usize| -> i64 {
@@ -785,7 +749,7 @@ pub(crate) fn dispatcher<'a>(
     };
 
     let result = match name {
-        b"init" => Value::Int(1),
+        b"init" => Value::Int(i32::from(HAS_FALLBACK_LINKER)),
         b"sizeofCif" => Value::Long(64),
         b"ffi_default_abi" => Value::Int(2), // FFI_WIN64
         b"ffi_type_struct" => Value::Int(FFI_TYPE_STRUCT as i32),
@@ -835,7 +799,7 @@ pub(crate) fn dispatcher<'a>(
             let status = get_struct_offsets(int_arg(0), long_arg(1) as u64, long_arg(2) as u64)?;
             Value::Int(status)
         }
-        b"doDowncall" => {
+        b"doDowncall" if descriptor == b"(JJJJLjava/lang/Object;JI[Ljava/lang/Object;I)V" => {
             do_downcall(
                 long_arg(0) as u64,
                 long_arg(1) as u64,
@@ -849,7 +813,7 @@ pub(crate) fn dispatcher<'a>(
             )?;
             Value::Null
         }
-        b"createClosure" => {
+        b"createClosure" if descriptor == b"(JLjava/lang/Object;[J)I" => {
             let ptrs_val = arguments.get(2).copied().unwrap_or(Value::Null);
             let mut ptrs = [0i64; 3];
             if let Value::PrimitiveArray(handle) = ptrs_val {

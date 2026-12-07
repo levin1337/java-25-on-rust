@@ -992,21 +992,6 @@ fn resolve_var_target<'a>(
     vh: usize,
     mode_args: &[Value<'a>],
 ) -> io::Result<(VarTarget<'a>, usize)> {
-    // VarHandle wrappers that delegate to a resolved target VarHandle
-    // (IndirectVarHandle, LazyInitializingVarHandle, ...).
-    let klass = object_klass(loader, vh)?;
-    if klass.class.name == b"java/lang/invoke/IndirectVarHandle" {
-        let target = object_field(loader, vh, b"target", b"Ljava/lang/invoke/VarHandle;")?;
-        let Value::Object(target_handle) = target else {
-            return Err(invalid("IndirectVarHandle without target"));
-        };
-        return resolve_var_target(loader, target_handle, mode_args);
-    }
-    if let Ok(Value::Object(target_handle)) =
-        object_field(loader, vh, b"target", b"Ljava/lang/invoke/VarHandle;")
-    {
-        return resolve_var_target(loader, target_handle, mode_args);
-    }
     // Array-shaped VarHandles carry `abase`/`ashift`.
     if object_field(loader, vh, b"abase", b"I").is_ok() {
         let (Some(array), Some(&Value::Int(_index))) =
@@ -1029,7 +1014,9 @@ fn resolve_var_target<'a>(
         io::Error::other(format!(
             "{} (VarHandle class {})",
             error,
-            String::from_utf8_lossy(&klass.class.name)
+            String::from_utf8_lossy(
+                object_klass(loader, vh).map_or(b"<unknown>".as_slice(), |klass| klass.class.name)
+            )
         ))
     })?;
     let offset = offset_value.long()?;
@@ -1439,6 +1426,21 @@ fn var_handle_access<'a>(
         if klass.class.name.starts_with(b"java/lang/invoke/VarHandleByteArrayAs") {
             return byte_array_view_access(loader, vh, &klass.class.name, op, mode_args);
         }
+        if klass.class.name == b"java/lang/invoke/SegmentVarHandle" {
+            return segment_var_handle_access(loader, vh, name, descriptor, mode_args);
+        }
+        if let Ok(Value::Object(target)) =
+            object_field(loader, vh, b"target", b"Ljava/lang/invoke/VarHandle;")
+        {
+            if klass.class.name == b"java/lang/invoke/IndirectVarHandle"
+                && let Value::Object(direct) =
+                    object_field(loader, vh, b"directTarget", b"Ljava/lang/invoke/VarHandle;")?
+                && object_klass(loader, direct)?.class.name == b"java/lang/invoke/SegmentVarHandle"
+            {
+                return indirect_segment_access(loader, vh, name, descriptor, mode_args);
+            }
+            return var_handle_access(loader, target, name, descriptor, mode_args);
+        }
     }
     let (target, ncoords) = resolve_var_target(loader, vh, mode_args)?;
     let value_args = &mode_args[ncoords.min(mode_args.len())..];
@@ -1576,18 +1578,24 @@ fn var_handle_access<'a>(
                 .static_fields
                 .get(index)
                 .ok_or_else(|| invalid("Invalid static field slot"))?;
-            let current = cell.get();
+            // Hold one borrow across read+compare+write: separate
+            // `cell.get()`/`cell.set()` calls are a TOCTOU pair — two
+            // threads can both observe `current == expected` and both
+            // write, corrupting contended statics (same bug class as the
+            // Unsafe CAS paths).
+            let mut cell_guard = cell.borrow_mut();
+            let current = *cell_guard;
             let result = match op {
                 AccessOp::Get => read_kind_value(current, kind),
                 AccessOp::Set => {
-                    cell.set(coerce_value(value_args[0], kind));
+                    *cell_guard = coerce_value(value_args[0], kind);
                     return Ok(None);
                 }
                 AccessOp::CompareAndSet | AccessOp::WeakCompareAndSet => {
                     let expected = coerce_value(value_args[0], kind);
                     let new_value = coerce_value(value_args[1], kind);
                     if values_equal(current, expected) {
-                        cell.set(new_value);
+                        *cell_guard = new_value;
                         Value::Int(1)
                     } else {
                         Value::Int(0)
@@ -1598,21 +1606,21 @@ fn var_handle_access<'a>(
                     let new_value = coerce_value(value_args[1], kind);
                     let old = read_kind_value(current, kind);
                     if values_equal(current, expected) {
-                        cell.set(new_value);
+                        *cell_guard = new_value;
                     }
                     old
                 }
                 AccessOp::GetAndSet => {
                     let new_value = coerce_value(value_args[0], kind);
                     let old = read_kind_value(current, kind);
-                    cell.set(new_value);
+                    *cell_guard = new_value;
                     old
                 }
                 AccessOp::GetAndAdd => {
                     let delta = coerce_value(value_args[0], kind);
                     let old = read_kind_value(current, kind);
                     let updated = numeric_add(old, delta, kind)?;
-                    cell.set(coerce_value(updated, kind));
+                    *cell_guard = coerce_value(updated, kind);
                     old
                 }
                 AccessOp::GetAndBitwiseOr
@@ -1621,7 +1629,7 @@ fn var_handle_access<'a>(
                     let delta = coerce_value(value_args[0], kind);
                     let old = read_kind_value(current, kind);
                     let updated = numeric_bitwise(old, delta, kind, op)?;
-                    cell.set(coerce_value(updated, kind));
+                    *cell_guard = coerce_value(updated, kind);
                     old
                 }
             };
@@ -1752,6 +1760,71 @@ fn var_handle_access<'a>(
             Ok(Some(result))
         }
     }
+}
+
+fn indirect_segment_access<'a>(
+    loader: &ClassLoader<'a>,
+    vh: usize,
+    name: &[u8],
+    descriptor: &[u8],
+    mode_args: &[Value<'a>],
+) -> io::Result<Option<Value<'a>>> {
+    use crate::share::runtime::javaCalls::{JavaCallArguments, JavaCalls};
+
+    let modes = loader.load(b"java/lang/invoke/VarHandle$AccessMode")?;
+    let mut args = JavaCallArguments::new();
+    args.push_oop(Value::String(loader.storage.alloc_slice_copy(name)));
+    let mode = JavaCalls::call_static(
+        loader, &modes, b"valueFromMethodName",
+        b"(Ljava/lang/String;)Ljava/lang/invoke/VarHandle$AccessMode;",
+        &args, &mut io::sink(),
+    )?.ok_or_else(|| invalid("Missing VarHandle access mode"))?;
+    let klass = object_klass(loader, vh)?;
+    let mut args = JavaCallArguments::new();
+    args.push_oop(Value::Object(vh));
+    args.push_oop(mode);
+    let Some(Value::Object(handle)) = JavaCalls::call_virtual(
+        loader, &klass, b"toMethodHandle",
+        b"(Ljava/lang/invoke/VarHandle$AccessMode;)Ljava/lang/invoke/MethodHandle;",
+        &args, &mut io::sink(),
+    )? else {
+        return Err(invalid("Missing VarHandle access method handle"));
+    };
+    let mut arguments = Vec::with_capacity(mode_args.len() + 1);
+    arguments.push(Value::Object(handle));
+    arguments.extend_from_slice(mode_args);
+    method_handle_invoke(loader, handle, b"invoke", descriptor, &arguments)
+}
+
+fn segment_var_handle_access<'a>(
+    loader: &ClassLoader<'a>,
+    vh: usize,
+    name: &[u8],
+    descriptor: &[u8],
+    mode_args: &[Value<'a>],
+) -> io::Result<Option<Value<'a>>> {
+    let Value::Object(form) = object_field(loader, vh, b"vform", b"Ljava/lang/invoke/VarForm;")?
+    else {
+        return Err(invalid("Segment VarHandle without VarForm"));
+    };
+    let impl_class = object_field(loader, form, b"implClass", b"Ljava/lang/Class;")?;
+    let impl_name = class_name(loader, impl_class)?;
+    let klass = loader.load(&impl_name)?;
+    let Some(tail) = descriptor
+        .strip_prefix(b"(Ljava/lang/foreign/MemorySegment;")
+        .or_else(|| descriptor.strip_prefix(b"(Ljava/lang/Object;"))
+    else {
+        return Err(wrong_method_type(loader));
+    };
+    let mut erased = b"(Ljava/lang/invoke/VarHandle;Ljava/lang/Object;".to_vec();
+    erased.extend_from_slice(tail);
+    let Some((declaring, index)) = find_method_member(&klass, name, &erased, true) else {
+        return Err(no_such_method(loader, name, &erased));
+    };
+    let mut arguments = Vec::with_capacity(mode_args.len() + 1);
+    arguments.push(Value::Object(vh));
+    arguments.extend_from_slice(mode_args);
+    execute_member(loader, &declaring, index, &arguments, true, declaring.class.name)
 }
 
 /// Coerces `value` to the expected parameter `kind` for MethodHandle `invoke`
@@ -2281,24 +2354,23 @@ fn lambda_name_eval<'a>(
     let args_value = object_field(loader, name_handle, b"arguments", b"[Ljava/lang/Object;")?;
     let mut call_args: Vec<Value<'a>> = Vec::new();
     if let Value::ObjectArray(arg_array) = args_value {
-        let arg_handles: Vec<usize> = {
+        let form_args = {
             let arrays = loader.obj_arrays.borrow();
             let array = arrays
                 .get(arg_array)
                 .ok_or_else(|| invalid("Invalid LambdaForm arguments"))?;
-            array
-                .elements
-                .iter()
-                .map(|v| match v {
-                    Value::Object(h) => Ok(*h),
-                    _ => Err(invalid("LambdaForm argument is not a name")),
-                })
-                .collect::<io::Result<Vec<_>>>()?
+            array.elements.clone()
         };
-        for arg_name in arg_handles {
-            let index_value = object_field(loader, arg_name, b"index", b"S")?;
-            let index = index_value.int()? as usize;
-            call_args.push(values.get(index).copied().unwrap_or(Value::Null));
+        for arg in form_args {
+            let value = if let Value::Object(handle) = arg
+                && object_klass(loader, handle)?.class.name == b"java/lang/invoke/LambdaForm$Name"
+            {
+                let index = object_field(loader, handle, b"index", b"S")?.int()? as usize;
+                values.get(index).copied().unwrap_or(Value::Null)
+            } else {
+                arg
+            };
+            call_args.push(value);
         }
     }
     let member_value = object_field(
@@ -2311,6 +2383,20 @@ fn lambda_name_eval<'a>(
         return Err(invalid("LambdaForm function without MemberName"));
     };
     let state = read_member_state(loader, member_handle)?;
+    if !member_is_field(&state) {
+        let ref_kind = member_ref_kind(state.flags);
+        let receiver = usize::from(matches!(
+            ref_kind,
+            REF_INVOKE_VIRTUAL | REF_INVOKE_INTERFACE | REF_INVOKE_SPECIAL
+        ));
+        let descriptor = member_descriptor(loader, &state)?;
+        let (kinds, _) = descriptor_kinds(&descriptor)?;
+        for (argument, kind) in call_args.iter_mut().skip(receiver).zip(kinds) {
+            if kind != 4 && matches!(argument, Value::Object(_)) {
+                *argument = coerce_to_kind(loader, *argument, kind)?;
+            }
+        }
+    }
     lambda_function_invoke(loader, state, &call_args)
 }
 

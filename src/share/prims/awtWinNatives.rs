@@ -320,6 +320,7 @@ mod win {
         fn GetPropW(hwnd: Hwnd, name: *const u16) -> usize;
         fn RemovePropW(hwnd: Hwnd, name: *const u16) -> i32;
         fn BringWindowToTop(hwnd: Hwnd) -> i32;
+        fn GetActiveWindow() -> Hwnd;
     }
 
     #[repr(C)]
@@ -612,6 +613,7 @@ mod win {
         fn AbortDoc(dc: Hwnd) -> i32;
         fn StartPage(dc: Hwnd) -> i32;
         fn EndPage(dc: Hwnd) -> i32;
+        #[link_name = "GetDeviceCaps"]
         fn GetDeviceCaps2(dc: Hwnd, index: i32) -> i32;
         fn SetTextColor(dc: Hwnd, color: u32) -> u32;
         fn SetBkMode(dc: Hwnd, mode: i32) -> i32;
@@ -623,6 +625,7 @@ mod win {
         fn CreatePen(style: i32, width: i32, color: u32) -> Hwnd;
         fn CreateSolidBrush(color: u32) -> Hwnd;
         fn SelectObject(dc: Hwnd, obj: Hwnd) -> Hwnd;
+        #[link_name = "DeleteObject"]
         fn DeleteObject3(obj: Hwnd) -> i32;
         fn PatBlt(dc: Hwnd, x: i32, y: i32, w: i32, h: i32, rop: u32) -> i32;
         fn StretchDIBits(dc: Hwnd, dx: i32, dy: i32, dw: i32, dh: i32, sx: i32, sy: i32, sw: i32, sh: i32, bits: *const c_void, info: *const BitmapInfo, usage: u32, rop: u32) -> i32;
@@ -638,6 +641,7 @@ mod win {
         fn SetGraphicsMode(dc: Hwnd, mode: i32) -> i32;
         fn AbortPath(dc: Hwnd) -> i32;
         fn ExtCreatePen(style: u32, width: u32, brush: Hwnd, count: u32, style_array: *const u32) -> Hwnd;
+        #[link_name = "GetDeviceCaps"]
         fn GetDeviceCaps3(dc: Hwnd, index: i32) -> i32;
         fn ExtEscape(dc: Hwnd, escape: i32, in_count: i32, in_data: *const c_void, out_count: i32, out_data: *mut c_void) -> i32;
         fn ResetDC(dc: Hwnd, devmode: *const c_void) -> Hwnd;
@@ -645,7 +649,9 @@ mod win {
         fn GetGlyphIndicesW(dc: Hwnd, str_: *const u16, len: i32, indices: *mut u16, flags: u32) -> i32;
         fn GetCharABCWidthsW(dc: Hwnd, first: u32, count: u32, widths: *mut c_void) -> i32;
         fn CreateCompatibleBitmap(dc: Hwnd, w: i32, h: i32) -> Hwnd;
+        #[link_name = "CreateCompatibleDC"]
         fn CreateCompatibleDC2(dc: Hwnd) -> Hwnd;
+        #[link_name = "BitBlt"]
         fn BitBlt2(dc: Hwnd, x: i32, y: i32, w: i32, h: i32, src: Hwnd, sx: i32, sy: i32, rop: u32) -> i32;
         fn DescribePixelFormat(dc: Hwnd, i: i32, size: u32, pfd: *mut c_void) -> i32;
         fn ChoosePixelFormat(dc: Hwnd, pfd: *const c_void) -> i32;
@@ -1481,6 +1487,7 @@ mod win {
         fn mixerGetNumDevs() -> u32;
         fn mixerGetLineInfoW(hmxobj: Hwnd, pmxl: *mut MixerLineW, fdw_info: u32) -> u32;
         fn mixerGetLineControlsW(hmxobj: Hwnd, pmxlc: *mut MixerLineControlsW, fdw_controls: u32) -> u32;
+        #[link_name = "mixerSetControlDetails"]
         fn mixerSetControlDetailsW(hmxobj: Hwnd, pmxcd: *mut MixerControlDetailsW, fdw_details: u32) -> u32;
         fn mixerGetControlDetailsW(hmxobj: Hwnd, pmxcd: *mut MixerControlDetailsW, fdw_details: u32) -> u32;
     }
@@ -3601,8 +3608,11 @@ mod win {
         fn RegSetValueExW(key: Hwnd, name: *const u16, res: u32, ty: u32, data: *const u8, cb: u32) -> u32;
         fn RegDeleteValueW(key: Hwnd, name: *const u16) -> u32;
         fn RegQueryInfoKeyW(key: Hwnd, class: *mut u16, cch: *mut u32, res: *mut u32, subkeys: *mut u32, maxsub: *mut u32, maxclass: *mut u32, values: *mut u32, maxval: *mut u32, maxdata: *mut u32, sec: *mut u32, lastw: *mut u64) -> u32;
+        #[link_name = "RegNotifyChangeKeyValue"]
         fn RegNotifyChangeKeyValueW(key: Hwnd, watch_sub: i32, filter: u32, event: Hwnd, async_: i32) -> u32;
+        #[link_name = "FindFirstPrinterChangeNotification"]
         fn FindFirstPrinterChangeNotificationW(hprn: Hwnd, flags: u32, category: u32, wait: *mut c_void) -> Hwnd;
+        #[link_name = "FindNextPrinterChangeNotification"]
         fn FindNextPrinterChangeNotificationW(hchng: Hwnd, flags: *mut u32, cat: *mut u32, wait: *mut c_void) -> i32;
         fn FindClosePrinterChangeNotification(hchng: Hwnd) -> i32;
         fn RegEnumKeyExW(key: Hwnd, idx: u32, name: *mut u16, cch: *mut u32, res: *mut u32, class: *mut u16, clsch: *mut u32, time: *mut u64) -> u32;
@@ -4628,6 +4638,7 @@ mod win {
     /// (JDK awt_Desktop.cpp returns it as a jstring, NULL on success).
     pub fn shell_execute(file: &str, verb: &str) -> Option<String> {
         unsafe extern "system" {
+            #[link_name = "ShellExecuteW"]
             fn ShellExecuteW2(hwnd: *mut c_void, op: *const u16, file: *const u16,
                               params: *const u16, dir: *const u16, show: i32) -> isize;
             fn FormatMessageW(flags: u32, src: *const c_void, msg: u32, lang: u32,
@@ -4772,6 +4783,8 @@ mod win {
     pub fn focus() -> isize { unsafe { GetFocus() as isize } }
     pub fn foreground() -> isize { unsafe { GetForegroundWindow() as isize } }
     pub fn set_foreground(hwnd: isize) -> i32 { unsafe { SetForegroundWindow(hwnd as Hwnd) } }
+    pub fn bring_to_top(hwnd: isize) -> i32 { unsafe { BringWindowToTop(hwnd as Hwnd) } }
+    pub fn active_window() -> isize { unsafe { GetActiveWindow() as isize } }
     pub fn get_parent(hwnd: isize) -> isize { unsafe { GetParent(hwnd as Hwnd) as isize } }
     /// MapWindowPoints(hwnd → screen) for a single point.
     pub fn map_to_screen(hwnd: isize, x: i32, y: i32) -> (i32, i32) {
@@ -4993,6 +5006,299 @@ mod win {
             SendMessageW(hwnd as Hwnd, EM_SETSEL, start as usize, end as isize);
             SendMessageW(hwnd as Hwnd, EM_REPLACESEL, 0, buf.as_ptr() as isize);
             SendMessageW(hwnd as Hwnd, EM_HIDESELECTION, 1, 1);
+        }
+    }
+    // ---- FileFontStrike GDI glyph path (libfontmanager/lcdglyph.c) ----
+    // GlyphInfo layout (sun/font/StrikeCache.java GlyphImageLayout, x64):
+    //   0 f32 advanceX, 4 f32 advanceY, 8 u16 width, 10 u16 height,
+    //   12 u16 rowBytes, 14 u8 managed, 16 f32 topLeftX, 20 f32 topLeftY,
+    //   24 ptr cellInfo, 32 ptr image (image data follows the 40-byte header).
+    const GLYPH_HDR: usize = 40;
+    static GLYPH_BLOCKS: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
+
+    fn glyph_lut(gamma_q: i32) -> Option<&'static [u8; 256]> {
+        // getIGTable — inverse-gamma LUT, gamma clamped to [100,220], /10 units.
+        const MIN_G: i32 = 100;
+        const MAX_G: i32 = 220;
+        let g = gamma_q.clamp(MIN_G, MAX_G);
+        let idx = (g - MIN_G) as usize;
+        static LUTS: std::sync::OnceLock<Mutex<Vec<Option<Box<[u8; 256]>>>>> = std::sync::OnceLock::new();
+        let mut tables = LUTS.get_or_init(|| Mutex::new(vec![None; (MAX_G - MIN_G + 1) as usize]));
+        let mut t = tables.lock().unwrap();
+        if t[idx].is_none() {
+            let ig = g as f64 / 1000.0; // gamma/10 then /100 == gamma/1000
+            let mut tab = Box::new([0u8; 256]);
+            tab[0] = 0;
+            tab[255] = 255;
+            for i in 1..255usize {
+                tab[i] = ((i as f64 / 255.0).powf(ig) * 255.0) as u8;
+            }
+            t[idx] = Some(tab);
+        }
+        // Leak-free access: return reference into the boxed table.
+        let r: &[u8; 256] = t[idx].as_ref().unwrap();
+        Some(unsafe { &*(r as *const [u8; 256]) })
+    }
+
+    /// Port of Java_sun_font_FileFontStrike__1getGlyphImageFromWindows
+    /// (lcdglyph.c). Returns GlyphInfo* as i64, 0 on failure.
+    /// `font_data_size` > 0 validates via GetFontData size match.
+    pub fn glyph_image_from_windows(family: &str, style: i32, size: i32, glyph: i32,
+                                    fm: bool, font_data_size: i32) -> i64 {
+        unsafe {
+            let h_wnd = GetDesktopWindow();
+            let h_desktop_dc = GetWindowDC(h_wnd);
+            if h_desktop_dc.is_null() { return 0; }
+            if GetDeviceCaps(h_desktop_dc, 12 /*BITSPIXEL*/) < 15 {
+                ReleaseDC(h_wnd, h_desktop_dc);
+                return 0;
+            }
+            let h_mem_dc = CreateCompatibleDC(h_desktop_dc);
+            if h_mem_dc.is_null() {
+                ReleaseDC(h_wnd, h_desktop_dc);
+                return 0;
+            }
+            if SetMapMode(h_mem_dc, 1 /*MM_TEXT*/) == 0 {
+                DeleteDC(h_mem_dc);
+                ReleaseDC(h_wnd, h_desktop_dc);
+                return 0;
+            }
+            let mut lf = LogFontW {
+                height: -size, width: 0, escapement: 0, orientation: 0,
+                weight: if style & 1 != 0 { 700 } else { 400 },
+                italic: if style & 2 != 0 { 0xff } else { 0 },
+                underline: 0, strike_out: 0,
+                char_set: 0 /*DEFAULT_CHARSET*/, out_precision: 7 /*OUT_TT_PRECIS*/,
+                clip_precision: 0, quality: 5 /*CLEARTYPE_QUALITY*/,
+                pitch_and_family: 0, face_name: [0; 32],
+            };
+            let src: Vec<u16> = family.encode_utf16().take(31).collect();
+            for (i, c) in src.iter().enumerate() { lf.face_name[i] = *c; }
+            let h_font = CreateFontIndirectW(&lf);
+            if h_font.is_null() {
+                DeleteDC(h_mem_dc);
+                ReleaseDC(h_wnd, h_desktop_dc);
+                return 0;
+            }
+            let old_font = SelectObject(h_mem_dc, h_font);
+            if font_data_size > 0 {
+                let actual = GetFontData(h_mem_dc, 0, 0, std::ptr::null_mut(), 0);
+                if actual as i32 != font_data_size {
+                    SelectObject(h_mem_dc, old_font);
+                    DeleteObject2(h_font);
+                    DeleteDC(h_mem_dc);
+                    ReleaseDC(h_wnd, h_desktop_dc);
+                    return 0;
+                }
+            }
+            let tmp_bmp = CreateCompatibleBitmap(h_desktop_dc, 1, 1);
+            if tmp_bmp.is_null() {
+                SelectObject(h_mem_dc, old_font);
+                DeleteObject2(h_font);
+                DeleteDC(h_mem_dc);
+                ReleaseDC(h_wnd, h_desktop_dc);
+                return 0;
+            }
+            let h_orig_bm = SelectObject(h_mem_dc, tmp_bmp);
+            let mut tm = TextMetricW { height:0,ascent:0,descent:0,internal_leading:0,external_leading:0,
+                ave_char_width:0,max_char_width:0,weight:0,overhang:0,digitized_angle_em:0,
+                first_char:0,last_char:0,default_char:0,break_char:0,pitch_and_family:0,italic:0,
+                underline:0,strike_out:0 };
+            if GetTextMetricsW(h_mem_dc, &mut tm) == 0 {
+                SelectObject(h_mem_dc, h_orig_bm);
+                SelectObject(h_mem_dc, old_font);
+                DeleteObject2(tmp_bmp);
+                DeleteObject2(h_font);
+                DeleteDC(h_mem_dc);
+                ReleaseDC(h_wnd, h_desktop_dc);
+                return 0;
+            }
+            let mut gm = GlyphMetrics { black_box_x:0, black_box_y:0,
+                origin: PointL{x:0,y:0}, inc: PointL{x:0,y:0} };
+            let mut mat = Mat2 { e_m11: Fixed{value:1,frac:0}, e_m12: Fixed::default(),
+                e_m21: Fixed::default(), e_m22: Fixed{value:1,frac:0} };
+            // GGO_METRICS(0)|GGO_GLYPH_INDEX(0x10), buffer len 0 → metrics only.
+            let err = GetGlyphOutlineW(h_mem_dc, glyph as u32, 0x10, &mut gm, 0, std::ptr::null_mut(), &mat);
+            if err as i32 == -1 /*GDI_ERROR*/ {
+                SelectObject(h_mem_dc, h_orig_bm);
+                SelectObject(h_mem_dc, old_font);
+                DeleteObject2(tmp_bmp);
+                DeleteObject2(h_font);
+                DeleteDC(h_mem_dc);
+                ReleaseDC(h_wnd, h_desktop_dc);
+                return 0;
+            }
+            let mut width = (gm.black_box_x as u16) as usize; // (unsigned short)gmBlackBoxX
+            let height = (gm.black_box_y as u16) as usize;
+            if width == 0 || height == 0 {
+                SelectObject(h_mem_dc, h_orig_bm);
+                SelectObject(h_mem_dc, old_font);
+                DeleteObject2(tmp_bmp);
+                DeleteObject2(h_font);
+                DeleteDC(h_mem_dc);
+                ReleaseDC(h_wnd, h_desktop_dc);
+                return 0;
+            }
+            let advance_x = (gm.inc.x as i16) as f32; // short advanceX
+            let advance_y = (gm.inc.y as i16) as f32;
+            let top_left_x = gm.origin.x;
+            let top_left_y = gm.origin.y;
+            // +3 padding (+1 more for fractional metrics), per lcdglyph.c.
+            width += 3;
+            if fm { width += 1; }
+            let mut dib_bytes_width = width * 3;
+            let extra_pad = dib_bytes_width % 4;
+            if extra_pad != 0 { dib_bytes_width += 4 - extra_pad; }
+            let mut bytes_width = width * 3;
+            let extra3 = bytes_width % 3;
+            if extra3 != 0 { bytes_width += 3 - extra3; }
+            let bm_w = width as i32;
+            let bm_h = height as i32;
+            let h_bitmap = CreateCompatibleBitmap(h_desktop_dc, bm_w, bm_h);
+            if h_bitmap.is_null() {
+                SelectObject(h_mem_dc, h_orig_bm);
+                SelectObject(h_mem_dc, old_font);
+                DeleteObject2(tmp_bmp);
+                DeleteObject2(h_font);
+                DeleteDC(h_mem_dc);
+                ReleaseDC(h_wnd, h_desktop_dc);
+                return 0;
+            }
+            SelectObject(h_mem_dc, h_bitmap);
+            // Fill black, then ExtTextOutW white glyph.
+            let rect = Rect { left: 0, top: 0, right: bm_w, bottom: bm_h };
+            let black = GetStockObject(4); // BLACK_BRUSH
+            FillRect(h_mem_dc, &rect, black);
+            SetBkColor(h_mem_dc, 0);
+            SetTextColor(h_mem_dc, 0x00FF_FFFF);
+            let mut x = -top_left_x + 1;
+            if fm { x += 1; }
+            let y = top_left_y - tm.ascent;
+            // ETO_OPAQUE(0x2)|ETO_GLYPH_INDEX(0x10); str = &glyphCode (u16).
+            let g16 = glyph as u16;
+            if ExtTextOutW(h_mem_dc, x, y, 0x12, &rect, &g16, 1, std::ptr::null()) == 0 {
+                SelectObject(h_mem_dc, h_orig_bm);
+                SelectObject(h_mem_dc, old_font);
+                DeleteObject2(tmp_bmp);
+                DeleteObject2(h_font);
+                DeleteObject2(h_bitmap);
+                DeleteDC(h_mem_dc);
+                ReleaseDC(h_wnd, h_desktop_dc);
+                return 0;
+            }
+            // GetDIBits into 24bpp top-down DIB.
+            SelectObject(h_mem_dc, h_orig_bm);
+            SelectObject(h_mem_dc, old_font);
+            DeleteObject2(h_font);
+            let mut bmi = BitmapInfo { bmi_header: BitmapInfoHeader {
+                size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                width: width as i32, height: -(height as i32), planes: 1, bit_count: 24,
+                compression: 0, size_image: 0, x_ppm: 0, y_ppm: 0, clr_used: 0, clr_important: 0 },
+                bmi_colors: [0; 3] };
+            let dib_image_size = dib_bytes_width * height;
+            let mut dib_image = vec![0u8; dib_image_size];
+            if GetDIBits(h_mem_dc, h_bitmap, 0, height as u32, dib_image.as_mut_ptr() as *mut c_void,
+                         &mut bmi, 0) == 0 {
+                DeleteObject2(h_bitmap);
+                DeleteObject2(tmp_bmp);
+                DeleteDC(h_mem_dc);
+                ReleaseDC(h_wnd, h_desktop_dc);
+                return 0;
+            }
+            let mut orient = 0i32;
+            let mut gamma = 0i32;
+            if SystemParametersInfoW(0x2012 /*SPI_GETFONTSMOOTHINGORIENTATION*/, 0, &mut orient as *mut i32 as *mut c_void, 0) == 0
+                || SystemParametersInfoW(0x200C /*SPI_GETFONTSMOOTHINGCONTRAST*/, 0, &mut gamma as *mut i32 as *mut c_void, 0) == 0 {
+                DeleteObject2(h_bitmap);
+                DeleteObject2(tmp_bmp);
+                DeleteDC(h_mem_dc);
+                ReleaseDC(h_wnd, h_desktop_dc);
+                return 0;
+            }
+            let ig = match glyph_lut(gamma / 10) { Some(t) => *t, None => {
+                DeleteObject2(h_bitmap);
+                DeleteObject2(tmp_bmp);
+                DeleteDC(h_mem_dc);
+                ReleaseDC(h_wnd, h_desktop_dc);
+                return 0;
+            }};
+            // Assemble GlyphInfo + image in one allocation.
+            let image_size = bytes_width * height;
+            let total = GLYPH_HDR + image_size;
+            let mut block = vec![0u8; total].into_boxed_slice();
+            let base = block.as_mut_ptr() as usize;
+            // header fields (native endianness = little).
+            fn put_f32(b: &mut [u8], o: usize, v: f32) { b[o..o+4].copy_from_slice(&v.to_le_bytes()); }
+            fn put_u16(b: &mut [u8], o: usize, v: u16) { b[o..o+2].copy_from_slice(&v.to_le_bytes()); }
+            let mut gw = width;
+            if fm { gw -= 1; }
+            put_f32(&mut block, 0, advance_x);
+            put_f32(&mut block, 4, advance_y);
+            put_u16(&mut block, 8, gw as u16);
+            put_u16(&mut block, 10, height as u16);
+            put_u16(&mut block, 12, bytes_width as u16);
+            block[14] = 0; // managed = UNMANAGED_GLYPH
+            let mut tlx = (top_left_x - 1) as f32;
+            if fm { tlx -= 1.0; }
+            put_f32(&mut block, 16, tlx);
+            put_f32(&mut block, 20, -(top_left_y as f32));
+            // cellInfo @24 = 0, image @32 = base+40
+            block[24..32].fill(0);
+            let img = (base + GLYPH_HDR) as u64;
+            block[32..40].copy_from_slice(&img.to_le_bytes());
+            // Pixel copy: DIB is BGR; JDK swaps to RGB unless orientation
+            // is FE_FONTSMOOTHINGORIENTATIONRGB(1), then applies ig LUT.
+            // C order: RGB-orient reads b,g,r; else reads r,g,b — i.e. the
+            // first byte is always treated as "blue-ish" channel source.
+            let mut extra = if fm { 1usize } else { 0usize };
+            let mut dib_row = 0usize;
+            for _y in 0..height {
+                let mut px = GLYPH_HDR;
+                let mut dp = dib_row;
+                for x in 0..width {
+                    // dibPixPtr reads 3 bytes; channel assignment depends on orient.
+                    let (c0, c1, c2) = (dib_image[dp], dib_image[dp + 1], dib_image[dp + 2]);
+                    dp += 3;
+                    // JDK: RGB-orient → b=c0,g=c1,r=c2 ; else r=c0,g=c1,b=c2
+                    let (r, g, b) = if orient == 1 {
+                        (c2, c1, c0)
+                    } else {
+                        (c0, c1, c2)
+                    };
+                    block[px] = ig[r as usize];
+                    block[px + 1] = ig[g as usize];
+                    block[px + 2] = ig[b as usize];
+                    px += 3;
+                    if !fm && x == width - 1 && (r | g | b) != 0 {
+                        extra = 1;
+                    }
+                }
+                dib_row += dib_bytes_width;
+            }
+            if extra == 0 {
+                // shrink glyph width by 1 (last column untouched)
+                let w = u16::from_le_bytes([block[8], block[9]]);
+                put_u16(&mut block, 8, w - 1);
+            }
+            DeleteObject2(h_bitmap);
+            DeleteObject2(tmp_bmp);
+            DeleteDC(h_mem_dc);
+            ReleaseDC(h_wnd, h_desktop_dc);
+            let ptr = Box::into_raw(block) as *mut u8;
+            GLYPH_BLOCKS.lock().unwrap().get_or_insert_with(HashMap::new)
+                .insert(ptr as usize, total);
+            ptr as i64
+        }
+    }
+
+    /// Free a GlyphInfo block allocated by glyph_image_from_windows.
+    pub fn glyph_image_free(ptr: usize) {
+        let len = GLYPH_BLOCKS.lock().unwrap().as_mut()
+            .and_then(|m| m.remove(&ptr));
+        if let Some(len) = len {
+            unsafe {
+                drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr as *mut u8, len)));
+            }
         }
     }
     // ---- scrollbar info (awt_Scrollbar.cpp) ----
@@ -5817,13 +6123,39 @@ mod win {
     unsafe extern "system" {
         fn GetTextExtentPoint32W(dc: Hwnd, str_: *const u16, count: i32, size: *mut Size) -> i32;
         fn CreateFontIndirectW(lf: *const LogFontW) -> Hwnd;
+        #[link_name = "DeleteObject"]
         fn DeleteObject2(obj: Hwnd) -> i32;
         fn CreateCompatibleDC(dc: Hwnd) -> Hwnd;
         fn FillRect(dc: Hwnd, rect: *const Rect, brush: Hwnd) -> i32;
         fn CreateDIBSection(dc: Hwnd, info: *const BitmapInfo, usage: u32, bits: *mut *mut c_void, sec: Hwnd, offset: u32) -> Hwnd;
         fn BitBlt(dc: Hwnd, x: i32, y: i32, w: i32, h: i32, src: Hwnd, sx: i32, sy: i32, rop: u32) -> i32;
         pub fn GetDIBits(dc: Hwnd, bmp: Hwnd, start: u32, lines: u32, bits: *mut c_void, info: *mut BitmapInfo, usage: u32) -> i32;
+        fn GetTextMetricsW(dc: Hwnd, tm: *mut TextMetricW) -> i32;
+        fn GetGlyphOutlineW(dc: Hwnd, glyph: u32, format: u32, gm: *mut GlyphMetrics, buf_len: u32, buf: *mut c_void, mat: *const Mat2) -> i32;
+        fn GetStockObject(index: i32) -> Hwnd;
     }
+
+    #[repr(C)]
+    pub struct TextMetricW {
+        pub height: i32, pub ascent: i32, pub descent: i32, pub internal_leading: i32,
+        pub external_leading: i32, pub ave_char_width: i32, pub max_char_width: i32,
+        pub weight: i32, pub overhang: i32, pub digitized_angle_em: u16,
+        pub first_char: u16, pub last_char: u16, pub default_char: u16,
+        pub break_char: u16, pub pitch_and_family: u8, pub italic: u8,
+        pub underline: u8, pub strike_out: u8,
+    }
+    #[repr(C)]
+    pub struct PointL { pub x: i32, pub y: i32 }
+    #[repr(C)]
+    pub struct GlyphMetrics {
+        pub black_box_x: u32, pub black_box_y: u32,
+        pub origin: PointL, pub inc: PointL,
+    }
+    #[repr(C)]
+    pub struct Mat2 { pub e_m11: Fixed, pub e_m12: Fixed, pub e_m21: Fixed, pub e_m22: Fixed }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct Fixed { pub value: i16, pub frac: u16 }
 
     #[repr(C)]
     pub struct LogFontW {
@@ -6349,6 +6681,8 @@ mod win {
     pub fn post_null(_: isize) {}
     pub fn peer_handles() -> Vec<usize> { Vec::new() }
     pub fn set_foreground(_: isize) -> i32 { 0 }
+    pub fn bring_to_top(_: isize) -> i32 { 0 }
+    pub fn active_window() -> isize { 0 }
     pub fn theme_open(_: &str, _: u32) -> isize { 0 }
     pub fn theme_close(_: isize) -> i32 { 0 }
     pub fn theme_int(_: isize, _: i32, _: i32, _: i32) -> i32 { 0 }
@@ -6381,6 +6715,8 @@ mod win {
     pub fn text_select(_: isize, _: i32, _: i32) {}
     pub fn text_enable_editing(_: isize, _: bool) {}
     pub fn text_area_replace(_: isize, _: &str, _: i32, _: i32) {}
+    pub fn glyph_image_from_windows(_: &str, _: i32, _: i32, _: i32, _: bool, _: i32) -> i64 { 0 }
+    pub fn glyph_image_free(_: usize) {}
     pub fn clipboard_set_text(_: &str) -> i32 { 0 }
     pub fn clipboard_get_text() -> Option<String> { None }
     pub fn clipboard_set_bytes(_: u32, _: &[u8]) -> i32 { 0 }
@@ -6555,6 +6891,16 @@ pub(crate) fn win_system_cursor_pub(t: i32) -> isize {
 #[cfg(not(windows))]
 pub(crate) fn win_system_cursor_pub(_t: i32) -> isize {
     0
+}
+
+/// lcdglyph.c port entry point for sun.font.FileFontStrike (java2dNatives).
+pub(crate) fn glyph_image_from_windows_pub(family: &str, style: i32, size: i32,
+    glyph: i32, fm: bool, font_data_size: i32) -> i64 {
+    w::glyph_image_from_windows(family, style, size, glyph, fm, font_data_size)
+}
+/// Free a GlyphInfo block (StrikeCache.freeLongPointer).
+pub(crate) fn glyph_image_free_pub(ptr: usize) {
+    w::glyph_image_free(ptr)
 }
 
 fn peer_hwnd(loader: &ClassLoader, peer: usize) -> isize {
@@ -9327,6 +9673,58 @@ pub(crate) fn dispatcher<'a>(
                 w::modal_set_blocker(hwnd, 0, enabled);
             }
             Value::Null
+        }
+        (b"sun/awt/windows/WWindowPeer", b"toFront") => {
+            // AwtWindow::_ToFront — SetWindowPos(HWND_TOP, NOMOVE|NOSIZE[+NOACTIVATE]),
+            // SetForegroundWindow when focusable && autoRequestFocus.
+            if let Some(p) = peer_arg(arguments) {
+                let hwnd = peer_hwnd(loader, p);
+                const WS_EX_NOACTIVATE: u32 = 0x08000000;
+                let ex = w::get_window_long(hwnd, -20) as u32;
+                let focusable = ex & WS_EX_NOACTIVATE == 0;
+                let auto_request_focus = true; // m_autoRequestFocus — no native setter
+                let mut flags = 0x3u32; // SWP_NOMOVE|SWP_NOSIZE
+                if !focusable || !auto_request_focus { flags |= 0x10; } // SWP_NOACTIVATE
+                w::set_pos_after(hwnd, 0 /*HWND_TOP*/, flags);
+                if focusable && auto_request_focus {
+                    w::set_foreground(hwnd);
+                }
+            }
+            Value::Null
+        }
+        (b"sun/awt/windows/WWindowPeer", b"setAlwaysOnTopNative") => {
+            // AwtWindow::_SetAlwaysOnTop → WM_AWT_SETALWAYSONTOP:
+            // SetWindowPos(TOPMOST/NOTOPMOST, NOMOVE|NOSIZE) + m_alwaysOnTop flag.
+            if let Some(p) = peer_arg(arguments) {
+                let hwnd = peer_hwnd(loader, p);
+                let on = bool_arg(arguments, 1) != 0;
+                // SWP_NOMOVE|SWP_NOSIZE = 0x3 (SWP_NOOWNERZORDER skipped —
+                // retained-hierarchy tracking not ported).
+                w::set_pos_after(hwnd, if on { -1 } else { -2 }, 0x3);
+                if on { w::window_flag_set(hwnd, 0x2); } else { w::window_flag_clear(hwnd, 0x2); }
+            }
+            Value::Null
+        }
+        (b"sun/awt/windows/WWindowPeer", b"requestWindowFocus") => {
+            // AwtWindow::_RequestWindowFocus → AwtSetActiveWindow core:
+            // BringWindowToTop + SetForegroundWindow + SetFocus, verify.
+            let mouse_cause = bool_arg(arguments, 1);
+            let r = peer_arg(arguments).map(|p| {
+                let hwnd = peer_hwnd(loader, p);
+                if w::is_window(hwnd) == 0 { return 0; }
+                if w::active_window() != hwnd {
+                    w::bring_to_top(hwnd);
+                    w::set_foreground(hwnd);
+                    if w::active_window() != hwnd { return 0; }
+                }
+                if w::focus() != hwnd {
+                    w::set_focus(hwnd);
+                    if w::focus() != hwnd { return 0; }
+                }
+                let _ = mouse_cause;
+                1
+            }).unwrap_or(0);
+            Value::Int(r)
         }
         (b"sun/awt/windows/WWindowPeer", _) => Value::Null,
 

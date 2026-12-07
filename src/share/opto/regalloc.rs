@@ -323,13 +323,38 @@ impl<'a> RegisterAllocator<'a> {
         live: &HashMap<usize, (HashSet<NodeId>, HashSet<NodeId>)>,
         valueTypes: &[Type],
     ) -> Result<(HashMap<NodeId, Loc>, usize), String> {
+        // Phi copies execute at the end of predecessor blocks, which can sit
+        // earlier in RPO order than the phi's defining region (e.g. an
+        // exceptional Start->handler edge).  Extend each phi's interval start
+        // to the earliest incoming edge position so the destination register
+        // is not reused by a value that is still live across that edge.
+        let mut phi_edge_start: HashMap<NodeId, usize> = HashMap::new();
+        for &b in &self.order {
+            let rpo = block_rpo(&self.schedule.blocks, b);
+            let edge_pos = rpo * POS_STRIDE + POS_STRIDE - 1;
+            let block = &self.schedule.blocks[b];
+            for e in block.succs.iter().chain(block.exc_succs.iter()) {
+                let succ_entry = self.schedule.blocks[e.block].entry;
+                if !matches!(self.gvn.node(succ_entry).op, Opcode::Region) {
+                    continue;
+                }
+                for phi in phis_of_region(self.gvn, succ_entry) {
+                    let cur = phi_edge_start.entry(phi).or_insert(usize::MAX);
+                    *cur = (*cur).min(edge_pos);
+                }
+            }
+        }
+
         let mut intervals: Vec<(NodeId, usize, usize, bool)> = Vec::with_capacity(vregs.len());
         for &v in vregs {
             let (br, pos) = self.def_key(v, use_def);
             if br == usize::MAX {
                 return Err(format!("materialized node {} has no definition", v));
             }
-            let start = br * POS_STRIDE + pos;
+            let mut start = br * POS_STRIDE + pos;
+            if let Some(&es) = phi_edge_start.get(&v) {
+                start = start.min(es);
+            }
             let mut end = self.end_key(v, use_def, live);
             if end < start {
                 end = start;

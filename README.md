@@ -87,6 +87,17 @@ cargo build --release
 JVM25_NO_JIT=1 ./target/release/jvm25-rust --modules ... -cp classes Main  # без JIT
 ```
 
+### Minecraft 26.3 на Windows
+
+Скрипт использует локальную установку Minecraft с уже загруженными библиотеками и ресурсами. Передайте каталог игры и файл `lib/modules` из Java 25. По умолчанию тестовый профиль `Player` пишет настройки, сохранения и логи в `target/minecraft`.
+
+```powershell
+cargo build --release --bin jvm25-rust
+./scripts/run-minecraft.ps1 -InstallDir 'D:/Programs/Minecraft/game' -Modules "$env:JAVA_HOME/lib/modules"
+```
+
+Для запуска через Fabric добавьте `-FabricProfile <путь к JSON профиля 26.3>`. Библиотеки Fabric должны быть в каталоге `libraries` той же установки. При зависании до окна добавьте `-DumpStacks` и перенаправьте потоки в лог через `*> minecraft-startup.log`.
+
 ### Тесты
 
 ```bash

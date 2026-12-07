@@ -315,7 +315,7 @@ fn loader_or_deopt() -> Option<Arc<ClassLoader<'static>>> {
 /// from a leaked `StubSite` pointer operand.  `None` means the
 /// constant-pool index was never resolved — always a deopt.
 fn site_slices(ptr: u64) -> Option<(&'static [u8], &'static [u8], &'static [u8])> {
-    if ptr == 0 {
+    if ptr == 0 || !crate::share::c1::c1_LIR::is_stub_site(ptr) {
         return None;
     }
     let site = unsafe { &*(ptr as *const StubSite) };
@@ -615,6 +615,55 @@ fn instanceFieldAccess(obj: u64, sitePtr: u64, stored: Option<u64>, frame: u64) 
     };
     let _roots = frame_roots(&loader, frame);
     if obj == 0 {
+        if std::env::var_os("JVM25_FIELD_DEBUG").is_some()
+            && let Some((o, n, d)) = site_slices(sitePtr)
+        {
+            let nm = runtime::current_nmethod();
+            let nmo = crate::share::code::codeCache::CodeCache::global()
+                .find_nmethod_at_address(nm);
+            let who = nmo
+                .as_ref()
+                .map(|m| {
+                    format!(
+                        "{}.{}{}",
+                        m.method_holder(),
+                        m.method_name(),
+                        m.method_signature()
+                    )
+                })
+                .unwrap_or_else(|| "?".to_string());
+            let pc = unsafe { STUB_CALLER_PC } as usize;
+            let bci = nmo
+                .as_ref()
+                .and_then(|m| m.pc_desc_near(pc))
+                .map(|d| d.bci())
+                .unwrap_or(-1);
+            let mut dump = String::new();
+            for i in 0..32usize {
+                let a = frame.wrapping_sub(8 + (i as u64) * 8);
+                let v = unsafe { (a as *const u64).read_unaligned() };
+                if v != 0 {
+                    dump.push_str(&format!(" [{}]={:#x}", i, v));
+                }
+            }
+            let mut rbx_v: u64;
+            unsafe {
+                core::arch::asm!("mov {}, rbx", out(reg) rbx_v);
+            }
+            eprintln!(
+                "[field-npe] {} bci={} pc={:#x} rbx={:#x} {}.{}{} stored={} frame={:#x}{}",
+                who,
+                bci,
+                pc,
+                rbx_v,
+                String::from_utf8_lossy(o),
+                String::from_utf8_lossy(n),
+                String::from_utf8_lossy(d),
+                stored.is_some(),
+                frame,
+                dump
+            );
+        }
         return throw_java(b"java/lang/NullPointerException", None);
     }
     let Value::Object(handle) = decode_ref(obj) else {
@@ -1671,11 +1720,29 @@ fn stub_entries() -> &'static [StubEntry] {
 /// `rsp` becomes exactly the value the JIT epilogue would have
 /// produced and `rip` lands where the pending outcome is read back
 /// into TLS by Rust.
+/// Debug aid (JVM25_FIELD_DEBUG): last stub caller's return address
+/// inside JIT code, written by every trampoline.  Racy by design —
+/// diagnostic only.
+#[unsafe(no_mangle)]
+pub static mut STUB_CALLER_PC: u64 = 0;
+
+/// Emits `mov r10,[rsp+0x28]; mov r11,&STUB_CALLER_PC; mov [r11],r10`
+/// right after the `sub rsp,0x28` prologue: captures the JIT return
+/// address (top of stack at trampoline entry) for diagnostics.
+fn emit_caller_pc_capture(b: &mut Vec<u8>) {
+    let addr = unsafe { &raw const STUB_CALLER_PC } as usize;
+    b.extend_from_slice(&[0x4C, 0x8B, 0x54, 0x24, 0x28]); // mov r10,[rsp+0x28]
+    b.extend_from_slice(&[0x49, 0xBB]); // mov r11, imm64
+    b.extend_from_slice(&(addr as u64).to_le_bytes());
+    b.extend_from_slice(&[0x4D, 0x89, 0x13]); // mov [r11],r10
+}
+
 fn trampoline_bytes(handler_addr: usize) -> Vec<u8> {
     let check_addr = stub_flow_check as *const () as usize;
     let unwind_addr = jit_unwind as *const () as usize;
-    let mut b = Vec::with_capacity(112);
+    let mut b = Vec::with_capacity(140);
     b.extend_from_slice(&[0x48, 0x83, 0xEC, 0x28]); // sub rsp,0x28
+    emit_caller_pc_capture(&mut b);
     // Win64 stack argument 5 ([rsp+0x20] after the sub, i.e. the qword
     // above the 32-byte shadow space): the JIT frame base in rbp.
     b.extend_from_slice(&[0x48, 0x89, 0x6C, 0x24, 0x20]); // mov [rsp+0x20],rbp
@@ -1712,8 +1779,9 @@ fn trampoline_bytes(handler_addr: usize) -> Vec<u8> {
 /// by an inline `ExcCheck` + handler dispatch; every other call keeps
 /// the unwinding trampoline so pending outcomes propagate unchanged.
 fn trampoline_bytes_no_unwind(handler_addr: usize) -> Vec<u8> {
-    let mut b = Vec::with_capacity(64);
+    let mut b = Vec::with_capacity(84);
     b.extend_from_slice(&[0x48, 0x83, 0xEC, 0x28]); // sub rsp,0x28
+    emit_caller_pc_capture(&mut b);
     b.extend_from_slice(&[0x48, 0x89, 0x6C, 0x24, 0x20]); // mov [rsp+0x20],rbp
     b.extend_from_slice(&[0x48, 0xB8]); // mov rax, imm64
     b.extend_from_slice(&(handler_addr as u64).to_le_bytes());

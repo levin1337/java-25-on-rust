@@ -76,6 +76,18 @@ impl MethodCompileFlags {
 /// exception table) and `Method` (access flags) from the same `Member` so
 /// C1/C2 can compile exactly the code the interpreter runs.  Returns `None`
 /// when the class or method cannot be resolved (native/abstract/missing).
+/// Compiler-thread count for one tier: `JVM25_*_THREADS` env override,
+/// else `available_parallelism / divisor` clamped to `[1, max]`.
+fn compiler_thread_count(env: &str, divisor: usize, max: usize) -> usize {
+    if let Some(v) = std::env::var(env).ok().and_then(|v| v.parse::<usize>().ok()) {
+        return v.clamp(1, 16);
+    }
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2);
+    (cpus / divisor).clamp(1, max)
+}
+
 fn resolve_method_obj(identity: &MethodIdentity) -> Option<Arc<Method>> {
     let loader = crate::share::runtime::threading::jvm_loader()?;
     let klass = loader
@@ -535,29 +547,52 @@ impl CompileBroker {
                 C2_STARTED.store(false, Ordering::Release);
                 return;
             }
-            let _ = std::thread::Builder::new()
-                .name("C2 CompilerThread0".to_string())
-                .stack_size(16 * 1024 * 1024)
-                .spawn(move || {
-                    crate::share::memory::heap::set_gc_exempt();
-                    broker.compiler_thread_loop(CompLevel::FullOptimization, None);
-                });
+            let threads = compiler_thread_count("JVM25_C2_THREADS", 3, 8);
+            // One compiler instance per thread: `compiler_for_level`
+            // round-robins across registered backends, so each worker
+            // gets its own `Mutex<C2Compiler>` and compiles in parallel.
+            for _ in 0..threads {
+                let c2: Arc<Mutex<dyn AbstractCompiler>> = Arc::new(Mutex::new(
+                    crate::share::opto::compiler::C2Compiler::new(),
+                ));
+                broker.register_compiler(c2);
+            }
+            for i in 0..threads {
+                let _ = std::thread::Builder::new()
+                    .name(format!("C2 CompilerThread{i}"))
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn({
+                        let broker = Self::global();
+                        move || {
+                            crate::share::memory::heap::set_gc_exempt();
+                            broker.compiler_thread_loop(CompLevel::FullOptimization, None);
+                        }
+                    });
+            }
         } else {
             static C1_STARTED: AtomicBool = AtomicBool::new(false);
             if C1_STARTED.swap(true, Ordering::AcqRel) {
                 return;
             }
             let broker = Self::global();
-            let c1: Arc<Mutex<dyn AbstractCompiler>> =
-                Arc::new(Mutex::new(crate::share::c1::c1_Compiler::C1Compiler::new()));
-            broker.register_compiler(c1);
-            let _ = std::thread::Builder::new()
-                .name("C1 CompilerThread0".to_string())
-                .stack_size(16 * 1024 * 1024)
-                .spawn(move || {
-                    crate::share::memory::heap::set_gc_exempt();
-                    broker.compiler_thread_loop(CompLevel::Simple, None);
-                });
+            let threads = compiler_thread_count("JVM25_C1_THREADS", 8, 4);
+            for _ in 0..threads {
+                let c1: Arc<Mutex<dyn AbstractCompiler>> =
+                    Arc::new(Mutex::new(crate::share::c1::c1_Compiler::C1Compiler::new()));
+                broker.register_compiler(c1);
+            }
+            for i in 0..threads {
+                let _ = std::thread::Builder::new()
+                    .name(format!("C1 CompilerThread{i}"))
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn({
+                        let broker = Self::global();
+                        move || {
+                            crate::share::memory::heap::set_gc_exempt();
+                            broker.compiler_thread_loop(CompLevel::Simple, None);
+                        }
+                    });
+            }
         }
     }
 
@@ -620,14 +655,22 @@ impl CompileBroker {
             .count() as i32
     }
 
-    /// `CompileBroker::compiler(comp_level)`: first registered compiler
-    /// supporting the level.
+    /// `CompileBroker::compiler(comp_level)`: round-robin across registered
+    /// compilers supporting the level so parallel compiler threads each get
+    /// their own backend instance instead of serializing on one mutex.
     pub fn compiler_for_level(&self, comp_level: CompLevel) -> Option<std::sync::Arc<Mutex<dyn AbstractCompiler>>> {
+        static RR: AtomicUsize = AtomicUsize::new(0);
         let comps = self.compilers.read().unwrap();
-        comps
+        let matching: Vec<_> = comps
             .iter()
-            .find(|c| c.lock().unwrap().supports_level(comp_level))
+            .filter(|c| c.lock().unwrap().supports_level(comp_level))
             .cloned()
+            .collect();
+        if matching.is_empty() {
+            return None;
+        }
+        let index = RR.fetch_add(1, Ordering::Relaxed) % matching.len();
+        Some(matching[index].clone())
     }
 
     pub fn policy(&self) -> &CompilationPolicy {
@@ -1232,6 +1275,9 @@ impl CompileBroker {
         // Stale/unloaded tasks and tasks submitted before a
         // `deinstall_method` epoch bump must not resurrect code.
         if task.is_stale() || task.is_unloaded() {
+            if std::env::var_os("JVM25_TRACE_COMPILE").is_some() {
+                eprintln!("[jit-osr-drop] {}.{}{} stale={} unloaded={}", task.method.class_name.as_str(), task.method.method_name.as_str(), task.method.descriptor.as_str(), task.is_stale(), task.is_unloaded());
+            }
             task.set_failure_reason("stale task");
             return;
         }
@@ -1243,6 +1289,9 @@ impl CompileBroker {
         {
             let inner = self.inner.lock().unwrap();
             if inner.method_epoch.get(&install_key).copied().unwrap_or(0) != task.submit_epoch {
+                if std::env::var_os("JVM25_TRACE_COMPILE").is_some() {
+                    eprintln!("[jit-osr-drop] {}.{}{} epoch mismatch", task.method.class_name.as_str(), task.method.method_name.as_str(), task.method.descriptor.as_str());
+                }
                 task.set_failure_reason("method deinstalled while compiling");
                 return;
             }
@@ -1393,6 +1442,18 @@ impl CompileBroker {
                     }
                     self.policy.note_level(&method_key, level, is_osr);
                     self.policy.note_completed(&method_key);
+                    if std::env::var_os("JVM25_TRACE_COMPILE").is_some() {
+                        eprintln!(
+                            "[jit-installed] {}.{}{} level={:?} osr={} entry_bci={} addr={:#x}",
+                            task.method.class_name.as_str(),
+                            task.method.method_name.as_str(),
+                            task.method.descriptor.as_str(),
+                            level,
+                            is_osr,
+                            entry_bci,
+                            addr
+                        );
+                    }
                 } else {
                     // install_nmethod succeeded but the registry lookup
                     // missed — report the failure instead of leaving the
@@ -1630,7 +1691,8 @@ impl CompileBroker {
             inner.total_invalidated_count += 1;
         }
 
-        if let Some((level, bci)) = actions.osr_compile {
+        let no_osr = std::env::var_os("JVM25_NO_OSR").is_some();
+        if !no_osr && let Some((level, bci)) = actions.osr_compile {
             let bci = osr_bci_hint.unwrap_or(bci);
             if let Some(t) = self.compile_method_ex(
                 class_name.clone(),

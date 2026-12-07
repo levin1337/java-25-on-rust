@@ -647,11 +647,27 @@ impl<'a> Scheduler<'a> {
                 let mut progress = false;
                 let mut next: Vec<NodeId> = Vec::with_capacity(pending.len());
                 for &m in &pending {
-                    let ready = self.gvn.node(m).inputs.iter().all(|&inp| {
-                        inp == NONE
-                            || !set.contains(&inp)
-                            || done.contains(&inp)
-                            || seg_done.contains(&inp)
+                    // Value readiness must see through pure nodes: an
+                    // effect's index/operand may be a pure chain (SubI, ...)
+                    // whose leaf is another scheduled effect.  Without the
+                    // transitive walk a consumer can be emitted before the
+                    // producer it indirectly depends on.
+                    let mut deps = HashSet::new();
+                    let mut visiting = HashSet::new();
+                    let node = self.gvn.node(m);
+                    if let Opcode::Call(_) = node.op {
+                        for &inp in node.inputs.iter().skip(2) {
+                            collect_materialized(self.gvn, inp, &mut deps, &mut visiting);
+                        }
+                    } else {
+                        for &i in effect_value_indices(&node.op) {
+                            if let Some(&inp) = node.inputs.get(i) {
+                                collect_materialized(self.gvn, inp, &mut deps, &mut visiting);
+                            }
+                        }
+                    }
+                    let ready = deps.iter().all(|&d| {
+                        !set.contains(&d) || done.contains(&d) || seg_done.contains(&d)
                     });
                     if ready {
                         out.push(m);

@@ -879,20 +879,21 @@ impl<'a> ClassLoader<'a> {
         {
             return Ok((bytes, None));
         }
-        let mut bytes = Vec::new();
+        let class_path = format!("{rel_path}.class");
 
         let mut sources = self.sources.borrow_mut();
         for source in sources.iter_mut() {
             match source {
                 ClassSource::Jar { archive: zip, path } => {
-                    if let Ok(mut entry) = zip.by_name(&format!("{rel_path}.class")) {
+                    if let Ok(mut entry) = zip.by_name(&class_path) {
+                        let mut bytes = Vec::new();
                         if entry.read_to_end(&mut bytes).is_ok() {
                             return Ok((bytes, Some(ClassOrigin::Jar(path.clone()))));
                         }
                     }
                 }
                 ClassSource::Directory(dir) => {
-                    let file_path = dir.join(format!("{rel_path}.class"));
+                    let file_path = dir.join(&class_path);
                     if file_path.exists() {
                         if let Ok(content) = fs::read(&file_path) {
                             return Ok((content, Some(ClassOrigin::Directory(dir.clone()))));

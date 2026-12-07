@@ -37,16 +37,7 @@ pub struct LoadedLibrary {
 impl LoadedLibrary {
     /// Returns the address of an exported symbol, if present.
     pub fn symbol(&self, name: &str) -> Option<*const std::ffi::c_void> {
-        if name.as_bytes().contains(&0) {
-            return None;
-        }
-        // libloading resolves symbols as typed values; fetch as a raw pointer.
-        unsafe {
-            self.library
-                .get::<*const std::ffi::c_void>(name.as_bytes())
-                .ok()
-                .map(|sym| *sym)
-        }
+        library_symbol(&self.library, name)
     }
 
     pub fn has_symbol(&self, name: &str) -> bool {
@@ -54,8 +45,43 @@ impl LoadedLibrary {
     }
 }
 
+fn library_symbol(library: &Library, name: &str) -> Option<*const std::ffi::c_void> {
+    if name.as_bytes().contains(&0) {
+        return None;
+    }
+    unsafe {
+        library
+            .get::<*const std::ffi::c_void>(name.as_bytes())
+            .ok()
+            .map(|sym| *sym)
+    }
+}
+
+fn open_library(path: &Path) -> io::Result<Library> {
+    #[cfg(windows)]
+    {
+        use libloading::os::windows::{
+            Library as WindowsLibrary, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+        };
+        let flags = if path.is_absolute() {
+            LOAD_LIBRARY_SEARCH_DEFAULT_DIRS | LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR
+        } else {
+            LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
+        };
+        unsafe { WindowsLibrary::load_with_flags(path, flags) }
+            .map(Into::into)
+            .map_err(|error| Error::other(format!("{}: {error}", path.display())))
+    }
+    #[cfg(not(windows))]
+    unsafe {
+        Library::new(path).map_err(Error::other)
+    }
+}
+
 pub struct NativeLibraries {
     loadedLibraries: Mutex<Vec<LoadedLibrary>>,
+    raw_libraries: Mutex<HashMap<usize, Library>>,
     searchPaths: Mutex<Vec<PathBuf>>,
     customSymbols: Mutex<HashMap<String, NativeFunction>>,
     next_handle: AtomicUsize,
@@ -67,6 +93,7 @@ impl NativeLibraries {
     pub fn new() -> Self {
         Self {
             loadedLibraries: Mutex::new(Vec::new()),
+            raw_libraries: Mutex::new(HashMap::new()),
             searchPaths: Mutex::new(vec![
                 PathBuf::from("."),
                 PathBuf::from("bin"),
@@ -147,6 +174,19 @@ impl NativeLibraries {
         self.loadPath(path)
     }
 
+    /// Each raw load has its own lifetime and does not participate in JNI lookup.
+    pub(crate) fn load_raw(&self, path: &Path) -> io::Result<usize> {
+        let library = open_library(path)?;
+        let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
+        self.raw_libraries.lock().unwrap().insert(handle, library);
+        Ok(handle)
+    }
+
+    pub(crate) fn unload_raw(&self, handle: usize) {
+        let library = self.raw_libraries.lock().unwrap().remove(&handle);
+        drop(library);
+    }
+
     fn loadPath(&self, path: &Path) -> io::Result<usize> {
         let loadPath = if path.is_absolute() {
             path.to_path_buf()
@@ -161,23 +201,7 @@ impl NativeLibraries {
             }
         }
         let loadStarted = super::nativeLookup::profile_enabled().then(std::time::Instant::now);
-        #[cfg(windows)]
-        let library: Library = {
-            use libloading::os::windows::{
-                Library as WindowsLibrary, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
-                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
-            };
-            unsafe {
-                WindowsLibrary::load_with_flags(
-                    &path,
-                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
-                )
-            }
-            .map_err(|error| Error::other(format!("{}: {error}", path.display())))?
-            .into()
-        };
-        #[cfg(not(windows))]
-        let library = unsafe { Library::new(&path) }.map_err(Error::other)?;
+        let library = open_library(&path)?;
         if let Some(started) = loadStarted {
             eprintln!("[dll-load] {:?} {}", started.elapsed(), path.display());
         }
@@ -275,6 +299,12 @@ impl NativeLibraries {
 
     /// Resolves an exported symbol address for `NativeLibrary.findEntry0`.
     pub fn findEntry(&self, handle: usize, symbol: &str) -> Option<usize> {
+        {
+            let raw = self.raw_libraries.lock().unwrap();
+            if let Some(library) = raw.get(&handle) {
+                return library_symbol(library, symbol).map(|address| address as usize);
+            }
+        }
         let libraries = self.loadedLibraries.lock().unwrap();
         libraries
             .iter()

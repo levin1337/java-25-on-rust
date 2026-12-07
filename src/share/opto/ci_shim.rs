@@ -110,17 +110,39 @@ impl CiSignature {
         let mut i = 1;
         let mut args = Vec::new();
         while i < b.len() && b[i] != b')' {
-            let k = match b[i] {
-                b'V' => CiSignatureKind::Void,
-                b'J' => CiSignatureKind::Long,
-                b'F' => CiSignatureKind::Float,
-                b'D' => CiSignatureKind::Double,
-                b'L' => {
-                    let end = desc[i..].find(';')? + i;
-                    i = end;
-                    CiSignatureKind::Object
+            // Array types: skip the bracket run, then the element type
+            // (primitive letter or L...;).  An array counts as one
+            // reference arg regardless of the element type.
+            let mut is_array = false;
+            while i < b.len() && b[i] == b'[' {
+                is_array = true;
+                i += 1;
+            }
+            if i >= b.len() {
+                return None;
+            }
+            let k = if is_array {
+                match b[i] {
+                    b'L' => {
+                        let end = desc[i..].find(';')? + i;
+                        i = end;
+                    }
+                    _ => {}
                 }
-                _ => CiSignatureKind::Int,
+                CiSignatureKind::Object
+            } else {
+                match b[i] {
+                    b'V' => CiSignatureKind::Void,
+                    b'J' => CiSignatureKind::Long,
+                    b'F' => CiSignatureKind::Float,
+                    b'D' => CiSignatureKind::Double,
+                    b'L' => {
+                        let end = desc[i..].find(';')? + i;
+                        i = end;
+                        CiSignatureKind::Object
+                    }
+                    _ => CiSignatureKind::Int,
+                }
             };
             args.push(k);
             i += 1;

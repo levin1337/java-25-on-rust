@@ -18,6 +18,7 @@ use super::objLayout::ObjLayout;
 use crate::share::classfile::{ClassFile, Constant, Member, SystemDictionary};
 use crate::share::interpreter::bytecodeInterpreter::Value;
 use crate::share::runtime::shareCell::Share;
+use std::collections::HashMap;
 use std::io::{self, Error};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -33,6 +34,12 @@ pub struct InstanceKlass<'a> {
     pub static_fields: Vec<Share<Value<'a>>>,
     pub static_field_infos: Vec<FieldInfo<'a>>,
     pub instance_field_infos: Vec<FieldInfo<'a>>,
+    /// Hash index over `instance_field_infos` for O(1) `instanceField`
+    /// lookups — the interpreter resolves a field on every
+    /// getfield/putfield, so the previous linear scan was a top cost.
+    instance_field_map: HashMap<(&'a [u8], &'a [u8]), usize>,
+    /// Same index for `static_fields`, parallel to `static_field_infos`.
+    static_field_map: HashMap<(&'a [u8], &'a [u8]), usize>,
     pub instance_field_offset: usize,
     pub total_instance_fields: usize,
     pub instance_size: usize,
@@ -251,6 +258,23 @@ impl<'a> InstanceKlass<'a> {
             }
         }
 
+        // First declaration wins on duplicate (name, descriptor) pairs,
+        // matching the linear scan's behaviour.
+        let mut instance_field_map: HashMap<(&'a [u8], &'a [u8]), usize> =
+            HashMap::with_capacity(instance_field_infos.len());
+        for info in &instance_field_infos {
+            instance_field_map
+                .entry((info.name, info.descriptor))
+                .or_insert(info.slot);
+        }
+        let mut static_field_map: HashMap<(&'a [u8], &'a [u8]), usize> =
+            HashMap::with_capacity(static_field_infos.len());
+        for (index, info) in static_field_infos.iter().enumerate() {
+            static_field_map
+                .entry((info.name, info.descriptor))
+                .or_insert(index);
+        }
+
         Ok(Self {
             class,
             super_klass,
@@ -260,6 +284,8 @@ impl<'a> InstanceKlass<'a> {
             static_fields,
             static_field_infos,
             instance_field_infos,
+            instance_field_map,
+            static_field_map,
             instance_field_offset,
             total_instance_fields,
             instance_size: layout_res.instance_size,
@@ -362,10 +388,11 @@ impl<'a> InstanceKlass<'a> {
     }
 
     pub fn staticField(&self, name: &[u8], descriptor: &[u8]) -> io::Result<&Share<Value<'a>>> {
-        for (info, cell) in self.static_field_infos.iter().zip(&self.static_fields) {
-            if info.name == name && info.descriptor == descriptor {
-                return Ok(cell);
-            }
+        if let Some(index) = self.static_field_map.get(&(name, descriptor)) {
+            return self
+                .static_fields
+                .get(*index)
+                .ok_or_else(|| Error::other("Invalid static field index"));
         }
         if let Some(super_k) = &self.super_klass {
             return super_k.staticField(name, descriptor);
@@ -386,11 +413,7 @@ impl<'a> InstanceKlass<'a> {
         name: &[u8],
         descriptor: &[u8],
     ) -> io::Result<Arc<Self>> {
-        if self
-            .static_field_infos
-            .iter()
-            .any(|field| field.name == name && field.descriptor == descriptor)
-        {
+        if self.static_field_map.contains_key(&(name, descriptor)) {
             return Ok(Arc::clone(self));
         }
         for interface in &self.interfaces {
@@ -447,10 +470,8 @@ impl<'a> InstanceKlass<'a> {
     }
 
     pub fn instanceField(&self, name: &[u8], descriptor: &[u8]) -> io::Result<usize> {
-        for info in &self.instance_field_infos {
-            if info.name == name && info.descriptor == descriptor {
-                return Ok(info.slot);
-            }
+        if let Some(slot) = self.instance_field_map.get(&(name, descriptor)) {
+            return Ok(*slot);
         }
         if let Some(super_k) = &self.super_klass {
             return super_k.instanceField(name, descriptor);

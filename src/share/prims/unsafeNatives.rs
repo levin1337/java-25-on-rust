@@ -182,9 +182,13 @@ pub(crate) fn invoke<'a>(
         ) => {
             let expected = arguments.get(3).copied().unwrap_or(Value::Null);
             let value = arguments.get(4).copied().unwrap_or(Value::Null);
-            Some(Value::Int(i32::from(compare_exchange_reference(
-                loader, arguments, 1, expected, value, false,
-            )?)))
+            Some(Value::Int(i32::from(atomic_ref(loader, arguments, 1, |old| {
+                if old == expected {
+                    (value, true)
+                } else {
+                    (old, false)
+                }
+            })?)))
         }
         (
             b"compareAndExchangeReference",
@@ -192,67 +196,89 @@ pub(crate) fn invoke<'a>(
         ) => {
             let expected = arguments.get(3).copied().unwrap_or(Value::Null);
             let value = arguments.get(4).copied().unwrap_or(Value::Null);
-            Some(compare_exchange_reference_value(
-                loader, arguments, 1, expected, value,
-            )?)
+            Some(atomic_ref(loader, arguments, 1, |old| {
+                if old == expected {
+                    (value, old)
+                } else {
+                    (old, old)
+                }
+            })?)
         }
         (b"compareAndSetInt", b"(Ljava/lang/Object;JII)Z") => {
-            let expected = int_arg(arguments, 3)?;
-            let value = int_arg(arguments, 4)?;
-            Some(Value::Int(i32::from(compare_exchange_int(
-                loader, arguments, 1, expected, value, false,
+            let expected = int_arg(arguments, 3)? as u32 as u64;
+            let value = int_arg(arguments, 4)? as u32 as u64;
+            Some(Value::Int(i32::from(atomic_raw(
+                loader, arguments, 1, 4,
+                |old| if old == expected { (value, true) } else { (old, false) },
             )?)))
         }
         (b"compareAndExchangeInt", b"(Ljava/lang/Object;JII)I") => {
-            let expected = int_arg(arguments, 3)?;
-            let value = int_arg(arguments, 4)?;
-            Some(Value::Int(compare_exchange_int_value(
-                loader, arguments, 1, expected, value,
-            )?))
+            let expected = int_arg(arguments, 3)? as u32 as u64;
+            let value = int_arg(arguments, 4)? as u32 as u64;
+            Some(Value::Int(
+                atomic_raw(loader, arguments, 1, 4, |old| {
+                    if old == expected {
+                        (value, old as u32 as i32)
+                    } else {
+                        (old, old as u32 as i32)
+                    }
+                })? as u32 as i32,
+            ))
         }
         (b"compareAndSetLong", b"(Ljava/lang/Object;JJJ)Z") => {
-            let expected = long_arg(arguments, 3)?;
-            let value = long_arg(arguments, 4)?;
-            Some(Value::Int(i32::from(compare_exchange_long(
-                loader, arguments, 1, expected, value, false,
+            let expected = long_arg(arguments, 3)? as u64;
+            let value = long_arg(arguments, 4)? as u64;
+            Some(Value::Int(i32::from(atomic_raw(
+                loader, arguments, 1, 8,
+                |old| if old == expected { (value, true) } else { (old, false) },
             )?)))
         }
         (b"compareAndExchangeLong", b"(Ljava/lang/Object;JJJ)J") => {
-            let expected = long_arg(arguments, 3)?;
-            let value = long_arg(arguments, 4)?;
-            Some(Value::Long(compare_exchange_long_value(
-                loader, arguments, 1, expected, value,
-            )?))
+            let expected = long_arg(arguments, 3)? as u64;
+            let value = long_arg(arguments, 4)? as u64;
+            Some(Value::Long(
+                atomic_raw(loader, arguments, 1, 8, |old| {
+                    if old == expected {
+                        (value, old as i64)
+                    } else {
+                        (old, old as i64)
+                    }
+                })? as i64,
+            ))
         }
         (b"getAndAddInt", b"(Ljava/lang/Object;JI)I") => {
-            let delta = int_arg(arguments, 3)?;
+            let delta = int_arg(arguments, 3)? as u32 as u64;
             Some(Value::Int(
-                get_and_add(loader, arguments, 1, 4, delta as u32 as u64, false)? as u32 as i32,
+                atomic_raw(loader, arguments, 1, 4, |old| {
+                    let new = old.wrapping_add(delta) & 0xFFFF_FFFF;
+                    (new, old as u32 as i32)
+                })? as u32 as i32,
             ))
         }
         (b"getAndAddLong", b"(Ljava/lang/Object;JJ)J") => {
-            let delta = long_arg(arguments, 3)?;
+            let delta = long_arg(arguments, 3)? as u64;
             Some(Value::Long(
-                get_and_add(loader, arguments, 1, 8, delta as u64, true)? as i64,
+                atomic_raw(loader, arguments, 1, 8, |old| {
+                    (old.wrapping_add(delta), old as i64)
+                })? as i64,
             ))
         }
         (b"getAndSetInt", b"(Ljava/lang/Object;JI)I") => {
-            let value = int_arg(arguments, 3)?;
-            let old = read_raw(loader, arguments, 1, 4)?.int()?;
-            write_raw(loader, arguments, 1, 4, Value::Int(value))?;
-            Some(Value::Int(old))
+            let value = int_arg(arguments, 3)? as u32 as u64;
+            Some(Value::Int(
+                atomic_raw(loader, arguments, 1, 4, |old| (value, old as u32 as i32))?
+                    as u32 as i32,
+            ))
         }
         (b"getAndSetLong", b"(Ljava/lang/Object;JJ)J") => {
-            let value = long_arg(arguments, 3)?;
-            let old = read_raw(loader, arguments, 1, 8)?.long()?;
-            write_raw(loader, arguments, 1, 8, Value::Long(value))?;
-            Some(Value::Long(old))
+            let value = long_arg(arguments, 3)? as u64;
+            Some(Value::Long(
+                atomic_raw(loader, arguments, 1, 8, |old| (value, old as i64))? as i64,
+            ))
         }
         (b"getAndSetReference", b"(Ljava/lang/Object;JLjava/lang/Object;)Ljava/lang/Object;") => {
             let new = arguments.get(3).copied().unwrap_or(Value::Null);
-            let old = read_reference(loader, arguments, 1)?;
-            write_reference(loader, arguments, 1, new)?;
-            Some(old)
+            Some(atomic_ref(loader, arguments, 1, |old| (new, old))?)
         }
         (b"allocateMemory0", b"(J)J") => {
             let size = usize::try_from(long_arg(arguments, 1)?)
@@ -982,58 +1008,100 @@ fn write_reference<'a>(
     }
 }
 
-fn compare_exchange_reference<'a>(
+/// Atomic read-modify-write on a primitive Unsafe field. The read, the
+/// `f(old_masked) -> (new_masked, result)` callback and the write all run
+/// under a single store borrow, so concurrent Unsafe/interpreter field
+/// accesses cannot interleave. Plain `read_raw` + `write_raw` pairs are
+/// TOCTOU: two threads can both observe `old == expected` and both write,
+/// corrupting lock state (AQS) — this helper is what makes
+/// compareAndSwap*/getAndAdd*/getAndSet*/getAndBitwise* actually atomic.
+fn atomic_raw<'a, R>(
     loader: &ClassLoader<'a>,
     arguments: &[Value<'a>],
     object_index: usize,
-    expected: Value<'a>,
-    value: Value<'a>,
-    _acquire: bool,
-) -> io::Result<bool> {
-    let old = read_reference(loader, arguments, object_index)?;
-    if old != expected {
-        return Ok(false);
+    size: usize,
+    f: impl FnOnce(u64) -> (u64, R),
+) -> io::Result<R> {
+    let object = object_arg(loader, arguments, object_index)?;
+    let offset = offset_arg(arguments, object_index + 1)?;
+    if matches!(object, Value::Null) && offset == THREAD_TID_SENTINEL_OFFSET {
+        let old = THREAD_TID_COUNTER.load(Ordering::Relaxed) as u64;
+        let (new, result) = f(old);
+        THREAD_TID_COUNTER.store(new as i64, Ordering::Relaxed);
+        return Ok(result);
     }
-    write_reference_with_value(loader, arguments, object_index, value)?;
-    Ok(true)
+    match object {
+        Value::Null => {
+            let old = read_offheap_raw(offset, size)?;
+            let (new, result) = f(old);
+            write_offheap_raw(offset, size, new)?;
+            Ok(result)
+        }
+        Value::ClassMirror(class) => {
+            let (klass, index, kind) = find_static_field(loader, class, offset)?;
+            let cell = klass
+                .static_fields
+                .get(index)
+                .ok_or_else(|| invalid("Invalid static field slot"))?;
+            let mut guard = cell.borrow_mut();
+            let old_value = *guard;
+            let old = value_to_raw(old_value, size)?;
+            let (new, result) = f(old);
+            let mut bytes = [0u8; 8];
+            bytes[..8].copy_from_slice(&value_to_raw(old_value, 8)?.to_le_bytes());
+            for index in 0..size {
+                bytes[index] = (new >> (index * 8)) as u8;
+            }
+            *guard = raw_to_value(kind, u64::from_le_bytes(bytes))?;
+            Ok(result)
+        }
+        Value::Object(handle) => {
+            let mut objects = loader.borrow_objects_mut();
+            let object = objects
+                .get_mut(handle)
+                .ok_or_else(|| invalid("Invalid object reference"))?;
+            let (slot, kind) = find_field(object, offset)?;
+            let old_value = object
+                .fields
+                .get(slot)
+                .copied()
+                .ok_or_else(|| invalid("Invalid field slot"))?;
+            let old = value_to_raw(old_value, size)?;
+            let (new, result) = f(old);
+            let mut bytes = [0u8; 8];
+            bytes[..8].copy_from_slice(&value_to_raw(old_value, 8)?.to_le_bytes());
+            for index in 0..size {
+                bytes[index] = (new >> (index * 8)) as u8;
+            }
+            object.fields[slot] = raw_to_value(kind, u64::from_le_bytes(bytes))?;
+            Ok(result)
+        }
+        Value::PrimitiveArray(handle) => {
+            let mut arrays = loader.arrays.borrow_mut();
+            let array = arrays
+                .get_mut(handle)
+                .ok_or_else(|| invalid("Invalid array reference"))?;
+            let old = read_array_raw(array, offset, size)?;
+            let (new, result) = f(old);
+            write_array_raw(array, offset, size, new)?;
+            Ok(result)
+        }
+        _ => Err(invalid("Unsupported Unsafe object")),
+    }
 }
 
-fn compare_exchange_reference_value<'a>(
+/// Atomic read-modify-write on a reference Unsafe field (same single-borrow
+/// guarantee as `atomic_raw`). `f` receives the current value and returns
+/// `(new_value, result)`; returning the old value as `new_value` still
+/// performs a write, so callers that must not write on failure should
+/// thread the decision through `result` and pass the old value back —
+/// writing the same reference back is a no-op.
+fn atomic_ref<'a, R>(
     loader: &ClassLoader<'a>,
     arguments: &[Value<'a>],
     object_index: usize,
-    expected: Value<'a>,
-    value: Value<'a>,
-) -> io::Result<Value<'a>> {
-    let old = read_reference(loader, arguments, object_index)?;
-    if old == expected {
-        write_reference_with_value(loader, arguments, object_index, value)?;
-    }
-    Ok(match old {
-        Value::Int(value) => Value::Int(value),
-        Value::Long(value) => Value::Long(value),
-        Value::Float(value) => Value::Float(value),
-        Value::Double(value) => Value::Double(value),
-        Value::String(value) => Value::String(value),
-        Value::ClassMirror(value) => Value::ClassMirror(value),
-        Value::HostString(value) => Value::HostString(value),
-        Value::Arguments(value) => Value::Arguments(value),
-        Value::PrimitiveArray(value) => Value::PrimitiveArray(value),
-        Value::Object(value) => Value::Object(value),
-        Value::ObjectArray(value) => Value::ObjectArray(value),
-        Value::ReturnAddress(value) => Value::ReturnAddress(value),
-        Value::Null => Value::Null,
-        Value::Output => Value::Output,
-        Value::Empty => Value::Empty,
-    })
-}
-
-fn write_reference_with_value<'a>(
-    loader: &ClassLoader<'a>,
-    arguments: &[Value<'a>],
-    object_index: usize,
-    value: Value<'a>,
-) -> io::Result<()> {
+    f: impl FnOnce(Value<'a>) -> (Value<'a>, R),
+) -> io::Result<R> {
     let object = object_arg(loader, arguments, object_index)?;
     let offset = offset_arg(arguments, object_index + 1)?;
     match object {
@@ -1046,8 +1114,10 @@ fn write_reference_with_value<'a>(
                 .static_fields
                 .get(index)
                 .ok_or_else(|| invalid("Invalid static field slot"))?;
-            cell.set(value);
-            Ok(())
+            let mut guard = cell.borrow_mut();
+            let (new, result) = f(*guard);
+            *guard = new;
+            Ok(result)
         }
         Value::Object(handle) => {
             let mut objects = loader.borrow_objects_mut();
@@ -1058,90 +1128,28 @@ fn write_reference_with_value<'a>(
             if !matches!(kind, b'L' | b'[') {
                 return Err(invalid("Unsafe field is not a reference"));
             }
-            object.fields[slot] = value;
-            Ok(())
+            if slot >= object.fields.len() {
+                return Err(invalid("Invalid field slot"));
+            }
+            let old = object.fields[slot];
+            let (new, result) = f(old);
+            object.fields[slot] = new;
+            Ok(result)
         }
         Value::ObjectArray(handle) => {
             let mut arrays = loader.obj_arrays.borrow_mut();
+            let array = arrays
+                .get_mut(handle)
+                .ok_or_else(|| invalid("Invalid object array reference"))?;
             let index =
                 usize::try_from(offset / 8).map_err(|_| invalid("Invalid Unsafe array offset"))?;
-            arrays
-                .get_mut(handle)
-                .ok_or_else(|| invalid("Invalid object array reference"))?
-                .set(index, value)
+            let old = array.get(index)?;
+            let (new, result) = f(old);
+            array.set(index, new)?;
+            Ok(result)
         }
         _ => Err(invalid("Unsupported Unsafe reference object")),
     }
-}
-
-fn compare_exchange_int<'a>(
-    loader: &ClassLoader<'a>,
-    arguments: &[Value<'a>],
-    object_index: usize,
-    expected: i32,
-    value: i32,
-    _acquire: bool,
-) -> io::Result<bool> {
-    let old = read_raw(loader, arguments, object_index, 4)?.int()?;
-    if old != expected {
-        return Ok(false);
-    }
-    write_raw(loader, arguments, object_index, 4, Value::Int(value))?;
-    Ok(true)
-}
-
-fn compare_exchange_int_value<'a>(
-    loader: &ClassLoader<'a>,
-    arguments: &[Value<'a>],
-    object_index: usize,
-    expected: i32,
-    value: i32,
-) -> io::Result<i32> {
-    let old = read_raw(loader, arguments, object_index, 4)?.int()?;
-    if old == expected {
-        write_raw(loader, arguments, object_index, 4, Value::Int(value))?;
-    }
-    Ok(old)
-}
-
-fn compare_exchange_long<'a>(
-    loader: &ClassLoader<'a>,
-    arguments: &[Value<'a>],
-    object_index: usize,
-    expected: i64,
-    value: i64,
-    _acquire: bool,
-) -> io::Result<bool> {
-    let old = read_raw(loader, arguments, object_index, 8)?.long()?;
-    if old != expected {
-        return Ok(false);
-    }
-    write_raw(loader, arguments, object_index, 8, Value::Long(value))?;
-    Ok(true)
-}
-
-fn get_and_add<'a>(
-    loader: &ClassLoader<'a>,
-    arguments: &[Value<'a>],
-    object_index: usize,
-    size: usize,
-    delta: u64,
-    wide: bool,
-) -> io::Result<u64> {
-    let mask = if size == 8 {
-        u64::MAX
-    } else {
-        (1u64 << (size * 8)) - 1
-    };
-    let old = read_raw(loader, arguments, object_index, size)?.value & mask;
-    let new = old.wrapping_add(delta) & mask;
-    let value = if wide {
-        Value::Long(new as i64)
-    } else {
-        Value::Int(new as u32 as i32)
-    };
-    write_raw(loader, arguments, object_index, size, value)?;
-    Ok(old)
 }
 
 #[derive(Clone, Copy)]
@@ -1190,52 +1198,35 @@ fn bitwise_access(name: &[u8], descriptor: &[u8]) -> Option<(BitwiseKind, Bitwis
     Some((kind, op))
 }
 
-fn get_and_bitwise<'a>(
-    loader: &ClassLoader<'a>,
-    arguments: &[Value<'a>],
-    object_index: usize,
-    size: usize,
-    mask: u64,
-    wide: bool,
-    op: BitwiseOp,
-) -> io::Result<u64> {
-    let bits = if size == 8 {
-        u64::MAX
-    } else {
-        (1u64 << (size * 8)) - 1
-    };
-    let old = read_raw(loader, arguments, object_index, size)?.value & bits;
-    let new = match op {
-        BitwiseOp::And => old & mask,
-        BitwiseOp::Or => old | mask,
-        BitwiseOp::Xor => old ^ mask,
-    } & bits;
-    let value = if wide {
-        Value::Long(new as i64)
-    } else {
-        Value::Int(new as u32 as i32)
-    };
-    write_raw(loader, arguments, object_index, size, value)?;
-    Ok(old)
-}
-
 fn get_and_bitwise_typed<'a>(
     loader: &ClassLoader<'a>,
     arguments: &[Value<'a>],
     kind: BitwiseKind,
     op: BitwiseOp,
 ) -> io::Result<Value<'static>> {
-    let (size, wide, mask) = match kind {
-        BitwiseKind::Boolean => (1usize, false, u64::from(bool_arg(arguments, 3)?)),
-        BitwiseKind::Byte => (1, false, u64::from(byte_arg(arguments, 3)? as u8)),
-        BitwiseKind::Char => (2, false, u64::from(char_arg(arguments, 3)?)),
-        BitwiseKind::Short => (2, false, u64::from(short_arg(arguments, 3)? as u16)),
-        BitwiseKind::Int => (4, false, u64::from(int_arg(arguments, 3)? as u32)),
-        BitwiseKind::Long => (8, true, long_arg(arguments, 3)? as u64),
-        BitwiseKind::Float => (4, false, u64::from(float_arg(arguments, 3)?.to_bits())),
-        BitwiseKind::Double => (8, true, double_arg(arguments, 3)?.to_bits()),
+    let (size, mask) = match kind {
+        BitwiseKind::Boolean => (1usize, u64::from(bool_arg(arguments, 3)?)),
+        BitwiseKind::Byte => (1, u64::from(byte_arg(arguments, 3)? as u8)),
+        BitwiseKind::Char => (2, u64::from(char_arg(arguments, 3)?)),
+        BitwiseKind::Short => (2, u64::from(short_arg(arguments, 3)? as u16)),
+        BitwiseKind::Int => (4, u64::from(int_arg(arguments, 3)? as u32)),
+        BitwiseKind::Long => (8, long_arg(arguments, 3)? as u64),
+        BitwiseKind::Float => (4, u64::from(float_arg(arguments, 3)?.to_bits())),
+        BitwiseKind::Double => (8, double_arg(arguments, 3)?.to_bits()),
     };
-    let old = get_and_bitwise(loader, arguments, 1, size, mask, wide, op)?;
+    let bits = if size == 8 {
+        u64::MAX
+    } else {
+        (1u64 << (size * 8)) - 1
+    };
+    let old = atomic_raw(loader, arguments, 1, size, |old| {
+        let new = match op {
+            BitwiseOp::And => old & mask,
+            BitwiseOp::Or => old | mask,
+            BitwiseOp::Xor => old ^ mask,
+        } & bits;
+        (new, old)
+    })?;
     Ok(match kind {
         BitwiseKind::Boolean => Value::Int(i32::from(old & 1 != 0)),
         BitwiseKind::Byte => Value::Int(i32::from(old as u8 as i8)),
@@ -1246,20 +1237,6 @@ fn get_and_bitwise_typed<'a>(
         BitwiseKind::Float => Value::Float(f32::from_bits(old as u32)),
         BitwiseKind::Double => Value::Double(f64::from_bits(old)),
     })
-}
-
-fn compare_exchange_long_value<'a>(
-    loader: &ClassLoader<'a>,
-    arguments: &[Value<'a>],
-    object_index: usize,
-    expected: i64,
-    value: i64,
-) -> io::Result<i64> {
-    let old = read_raw(loader, arguments, object_index, 8)?.long()?;
-    if old == expected {
-        write_raw(loader, arguments, object_index, 8, Value::Long(value))?;
-    }
-    Ok(old)
 }
 
 fn field_offset_by_name<'a>(

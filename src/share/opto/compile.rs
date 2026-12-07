@@ -98,8 +98,12 @@ impl Compile {
     }
 
     fn dbg_dump(&self, tag: &str) {
-        if std::env::var("JVM25_DBG_PHASES").is_ok() {
-            eprintln!("=== {} ===", tag);
+        let enabled = std::env::var("JVM25_DBG_PHASES").is_ok()
+            && std::env::var("JVM25_DBG_METHOD")
+                .map(|m| self.method_name == m)
+                .unwrap_or(true);
+        if enabled {
+            eprintln!("=== {} {} ===", tag, self.method_name);
             for n in &self.gvn.nodes {
                 eprintln!("N{} {:?} in={:?}", n.id, n.op, n.inputs);
             }
@@ -255,6 +259,82 @@ mod tests {
             code,
             handlers: &[],
         }
+    }
+
+    #[test]
+    fn bisect_loop_nocall() {
+        // same shape minus invokestatic: caload; ifeq 20; iinc; goto 0
+        let code: &[u8] = &[
+            0x1b, 0x1c, 0xa2, 0x00, 0x12, 0x2a, 0x1b, 0x2e, 0x99, 0x00, 0x09, 0x84,
+            0x01, 0x01, 0xa7, 0xff, 0xf2, 0x1b, 0xac,
+        ];
+        let options = BackendOptions {
+            stubs: crate::share::jitruntime::stub_map(),
+            stubs_no_unwind: crate::share::jitruntime::stub_map_no_unwind(),
+            ..BackendOptions::default()
+        };
+        let mut c = Compile::compile(&method(code, 3), &BuilderContext::empty());
+        let emitted = c
+            .backend(&method(code, 3), &BuilderContext::empty(), &options)
+            .expect("backend");
+        eprintln!("nocall len={} code={:02x?}", emitted.code.len(), emitted.code);
+    }
+
+    #[test]
+    fn bisect_straightline() {
+        // no loop: iload_1 iload_2 if_icmpge 8 iload_1 ireturn iconst_m1 ireturn
+        let code: &[u8] = &[0x1b, 0x1c, 0xa2, 0x00, 0x06, 0x1b, 0xac, 0x03, 0xac];
+        let mut c = Compile::compile(&method(code, 3), &BuilderContext::empty());
+        let emitted = c
+            .backend(
+                &method(code, 3),
+                &BuilderContext::empty(),
+                &BackendOptions::default(),
+            )
+            .expect("backend");
+        eprintln!("straight len={} code={:02x?}", emitted.code.len(), emitted.code);
+    }
+
+    #[test]
+    fn bisect_goto_only() {
+        // iload_1; goto -3 (infinite-ish); unreachable tail
+        let code: &[u8] = &[0x1b, 0xa7, 0xff, 0xfd, 0xac];
+        let mut c = Compile::compile(&method(code, 3), &BuilderContext::empty());
+        let emitted = c
+            .backend(
+                &method(code, 3),
+                &BuilderContext::empty(),
+                &BackendOptions::default(),
+            )
+            .expect("backend");
+        eprintln!("goto len={} code={:02x?}", emitted.code.len(), emitted.code);
+    }
+
+    #[test]
+    fn compiles_nextnonslash_loop() {
+        // sun.nio.fs.WindowsPathParser.nextNonSlash([CII)I — the method
+        // whose C2 output collapsed to a bare ud2 in production.
+        // iload_1; iload_2; if_icmpge 20; aload_0; iload_1; caload;
+        // invokestatic #1; ifeq 20; iinc 1,1; goto 0; iload_1; ireturn
+        let code: &[u8] = &[
+            0x1b, 0x1c, 0xa2, 0x00, 0x12, 0x2a, 0x1b, 0x2e, 0xb8, 0x00, 0x01, 0x99, 0x00,
+            0x09, 0x84, 0x01, 0x01, 0xa7, 0xff, 0xef, 0x1b, 0xac,
+        ];
+        let options = BackendOptions {
+            stubs: crate::share::jitruntime::stub_map(),
+            stubs_no_unwind: crate::share::jitruntime::stub_map_no_unwind(),
+            ..BackendOptions::default()
+        };
+        let mut c = Compile::compile(&method(code, 3), &BuilderContext::empty());
+        let emitted = c
+            .backend(&method(code, 3), &BuilderContext::empty(), &options)
+            .expect("backend should emit code");
+        assert!(
+            emitted.code.len() > 0x30,
+            "collapsed body: {} bytes: {:02x?}",
+            emitted.code.len(),
+            emitted.code
+        );
     }
 
     #[test]

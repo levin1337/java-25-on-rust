@@ -124,6 +124,8 @@ struct DebugInfo {
     native: String,
     /// Java thread id for correlation with [jthread]/[block] traces.
     java_tid: u64,
+    /// `shareCell::os_tid` for correlation with `[block]`/`[share-longhold]`.
+    os_tid: u64,
 }
 
 static THREAD_DEBUG: std::sync::LazyLock<Mutex<HashMap<std::thread::ThreadId, DebugInfo>>> =
@@ -136,7 +138,12 @@ pub fn debug_native(label: String) {
         return;
     }
     let id = crate::share::prims::jniReferences::current_thread_id();
-    THREAD_DEBUG.lock().entry(id).or_default().native = label;
+    {
+        let mut debug = THREAD_DEBUG.lock();
+        let entry = debug.entry(id).or_default();
+        entry.native = label;
+        entry.os_tid = crate::share::runtime::shareCell::os_tid_pub();
+    }
 }
 
 /// Records the calling thread's interpreter frame sites.
@@ -145,7 +152,12 @@ pub fn debug_frames(frames: Vec<String>) {
         return;
     }
     let id = crate::share::prims::jniReferences::current_thread_id();
-    THREAD_DEBUG.lock().entry(id).or_default().frames = frames;
+    {
+        let mut debug = THREAD_DEBUG.lock();
+        let entry = debug.entry(id).or_default();
+        entry.frames = frames;
+        entry.os_tid = crate::share::runtime::shareCell::os_tid_pub();
+    }
 }
 
 /// Records the calling thread's Java thread id.
@@ -176,12 +188,14 @@ pub fn ensure_watchdog() {
                     frames: info.frames.clone(),
                     native: info.native.clone(),
                     java_tid: info.java_tid,
+                    os_tid: info.os_tid,
                 }))
                 .collect();
             for (id, info) in snapshot {
                 eprintln!(
-                    "[watchdog] os={id:?} java_tid={} native={} frames={:?}",
+                    "[watchdog] os={id:?} java_tid={} os_tid={} native={} frames={:?}",
                     info.java_tid,
+                    info.os_tid,
                     if info.native.is_empty() { "-".to_string() } else { info.native },
                     info.frames
                 );
@@ -581,12 +595,19 @@ pub fn park(
 /// `unpark` sets this thread's permit or the deadline hits.
 fn park_os(tid: u64, deadline: Option<Instant>) -> io::Result<()> {
     if std::env::var_os("JVM25_BLOCKTRACE").is_some() {
-        eprintln!("[block] park_os tid={tid} deadline={deadline:?}");
+        let mut site = String::new();
+        crate::share::interpreter::bytecodeInterpreter::for_each_active_frame(&mut |f| {
+            site = f.site().to_string();
+        });
+        eprintln!("[block] park_os tid={tid} deadline={deadline:?} site={site}");
     }
     let mut permits = PARK_STATE.lock();
     loop {
         if permits.get(&tid).copied().unwrap_or(false) {
             permits.insert(tid, false);
+            if std::env::var_os("JVM25_BLOCKTRACE").is_some() {
+                eprintln!("[block] park-return tid={tid}");
+            }
             return Ok(());
         }
         match deadline {
@@ -598,7 +619,10 @@ fn park_os(tid: u64, deadline: Option<Instant>) -> io::Result<()> {
                 let _ = PARK_COND.wait_for(&mut permits, d - now);
             }
             None => {
-                PARK_COND.wait(&mut permits);
+                // Timed wait as a lost-wakeup safety net: a permit set
+                // between the check and the wait, or a notify consumed by
+                // a spurious wakeup race, is re-checked every 250 ms.
+                let _ = PARK_COND.wait_for(&mut permits, Duration::from_millis(250));
             }
         }
     }
@@ -623,11 +647,16 @@ pub fn unpark(loader: &ClassLoader<'_>, value: Value<'_>) -> io::Result<()> {
         (*loader.current_thread_object_handle().borrow() == Some(handle)).then(main_tid)
     });
     if let Some(tid) = tid {
+        if std::env::var_os("JVM25_BLOCKTRACE").is_some() {
+            eprintln!("[block] unpark tid={tid} handle={handle}");
+        }
         {
             let mut permits = PARK_STATE.lock();
             permits.insert(tid, true);
         }
         PARK_COND.notify_all();
+    } else if std::env::var_os("JVM25_UNPARK_TRACE").is_some() {
+        eprintln!("[unpark-lost] handle={handle} java_threads={}", loader.java_threads.borrow().len());
     }
     Ok(())
 }

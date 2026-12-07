@@ -45,6 +45,16 @@ thread_local! {
     /// uses it to locate the frame's epilogue for a register-restoring
     /// unwind.
     static CURRENT_NMETHOD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// >0 while this thread executes compiled code (including any stubs
+    /// it calls).  GC root snapshots use it to decide whether the
+    /// native-stack scan for JIT-frame references is needed at all.
+    static IN_JIT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether this thread currently has compiled frames on its stack.
+#[inline]
+pub fn jit_active() -> bool {
+    IN_JIT.with(|c| c.get() != 0)
 }
 
 /// Result channel between JIT-called stubs and `try_invoke`.
@@ -464,10 +474,30 @@ fn try_invoke_inner<'a>(
     if addr == 0 {
         return None;
     }
-    let sig = parse_signature(descriptor, is_static)?;
+    let trace_unsup = std::env::var_os("JVM25_UNSUP_TRACE").is_some();
+    macro_rules! unsup {
+        ($why:expr) => {{
+            if trace_unsup {
+                static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40 {
+                    eprintln!(
+                        "[unsup] {} desc={} args={} static={}",
+                        $why,
+                        String::from_utf8_lossy(descriptor),
+                        arguments.len(),
+                        is_static
+                    );
+                }
+            }
+            return None;
+        }};
+    }
+    let Some(sig) = parse_signature(descriptor, is_static) else {
+        unsup!("sig");
+    };
     let expected = sig.params().len() + usize::from(sig.is_instance);
     if expected != arguments.len() {
-        return None;
+        unsup!("arity");
     }
     let mut regs = [0u64; 4];
     let mut xmm = [0u64; 4];
@@ -498,9 +528,9 @@ fn try_invoke_inner<'a>(
             (SlotKind::Float64, Value::Double(v)) => v.to_bits(),
             (SlotKind::Ref, _) => match encode_ref(value) {
                 Some(bits) => bits,
-                None => return None,
+                None => unsup!("ref-enc"),
             },
-            _ => return None,
+            _ => unsup!("kind"),
         };
         if arg_index < 4 {
             if is_float {
@@ -511,7 +541,7 @@ fn try_invoke_inner<'a>(
         } else {
             let s = arg_index - 4;
             if s >= MAX_STACK_ARGS {
-                return None;
+                unsup!("stack-args");
             }
             stack[s] = bits;
             nstack = s + 1;
@@ -543,7 +573,9 @@ fn try_invoke_inner<'a>(
         nstack,
         addr,
     };
+    IN_JIT.with(|c| c.set(c.get() + 1));
     let (raw, xmm_raw) = unsafe { invoke_raw(&call_args) };
+    IN_JIT.with(|c| c.set(c.get() - 1));
     set_current_nmethod(prev_nmethod);
     set_frame_qwords(prev_frame_qwords);
     set_depth(previousDepth);
@@ -615,7 +647,9 @@ pub fn invoke_osr<'a>(
         let roots = buf.iter().copied().filter_map(frameRoot).collect();
         stubs::register_frame_roots(&loader, roots)
     });
+    IN_JIT.with(|c| c.set(c.get() + 1));
     let (raw, xmm_raw) = unsafe { invoke_raw(&call_args) };
+    IN_JIT.with(|c| c.set(c.get() - 1));
     set_current_nmethod(prev_nmethod);
     set_frame_qwords(prev_frame_qwords);
     set_depth(previous_depth);

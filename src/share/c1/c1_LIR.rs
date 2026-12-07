@@ -137,6 +137,27 @@ fn leak_bytes(bytes: &[u8]) -> *const u8 {
     leaked.as_ptr()
 }
 
+/// Registry of every leaked `StubSite` pointer ever handed to JIT code.
+/// Stubs validate the operand against it before dereferencing: a garbage
+/// pointer (codegen bug) deopts instead of faulting inside `as_slices`.
+static STUB_SITES: std::sync::OnceLock<
+    std::sync::RwLock<std::collections::HashSet<u64>>,
+> = std::sync::OnceLock::new();
+
+fn stub_sites() -> &'static std::sync::RwLock<std::collections::HashSet<u64>> {
+    STUB_SITES.get_or_init(|| std::sync::RwLock::new(std::collections::HashSet::new()))
+}
+
+pub fn register_stub_site(ptr: u64) {
+    if ptr != 0 {
+        stub_sites().write().unwrap().insert(ptr);
+    }
+}
+
+pub fn is_stub_site(ptr: u64) -> bool {
+    ptr != 0 && stub_sites().read().unwrap().contains(&ptr)
+}
+
 /// Registers `info` in the leaked-site table and returns its stable
 /// pointer as a `u64` operand.  Returns 0 when the constant-pool
 /// index was not resolved — stubs treat site 0 as "cannot service"
@@ -151,7 +172,9 @@ pub fn stub_site_ptr(info: Option<&super::c1_GraphBuilder::SiteInfo>) -> u64 {
         desc: leak_bytes(info.desc.as_bytes()),
         desc_len: info.desc.len(),
     }));
-    site as *const StubSite as u64
+    let ptr = site as *const StubSite as u64;
+    register_stub_site(ptr);
+    ptr
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -171,17 +171,30 @@ pub struct PolicyThresholds {
     pub increase_first_tier_threshold_at: f64,
 }
 
+fn env_u32(name: &str, default: u32) -> u32 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(default)
+}
+
 impl Default for PolicyThresholds {
     fn default() -> Self {
         Self {
-            tier3_invocation_threshold: TIER3_INVOCATION_THRESHOLD,
+            tier3_invocation_threshold: env_u32(
+                "JVM25_T3_INVOCATION",
+                TIER3_INVOCATION_THRESHOLD,
+            ),
             tier3_min_invocation_threshold: TIER3_MIN_INVOCATION_THRESHOLD,
-            tier3_compile_threshold: TIER3_COMPILE_THRESHOLD,
-            tier3_backedge_threshold: TIER3_BACKEDGE_THRESHOLD,
-            tier4_invocation_threshold: TIER4_INVOCATION_THRESHOLD,
+            tier3_compile_threshold: env_u32("JVM25_T3_COMPILE", TIER3_COMPILE_THRESHOLD),
+            tier3_backedge_threshold: env_u32("JVM25_T3_BACKEDGE", TIER3_BACKEDGE_THRESHOLD),
+            tier4_invocation_threshold: env_u32(
+                "JVM25_T4_INVOCATION",
+                TIER4_INVOCATION_THRESHOLD,
+            ),
             tier4_min_invocation_threshold: TIER4_MIN_INVOCATION_THRESHOLD,
-            tier4_compile_threshold: TIER4_COMPILE_THRESHOLD,
-            tier4_backedge_threshold: TIER4_BACKEDGE_THRESHOLD,
+            tier4_compile_threshold: env_u32("JVM25_T4_COMPILE", TIER4_COMPILE_THRESHOLD),
+            tier4_backedge_threshold: env_u32("JVM25_T4_BACKEDGE", TIER4_BACKEDGE_THRESHOLD),
             tier3_load_feedback: TIER3_LOAD_FEEDBACK,
             tier4_load_feedback: TIER4_LOAD_FEEDBACK,
             tier3_delay_on: TIER3_DELAY_ON,

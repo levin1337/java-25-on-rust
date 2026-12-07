@@ -150,6 +150,21 @@ impl AbstractCompiler for C2Compiler {
                 CompLevel::FullOptimization,
             ));
         }
+        // JVM25_C2_SKIP: comma-separated class-name prefixes excluded from
+        // C2 (they fall back to the next tier).  Diagnostic/workaround knob.
+        if let Ok(skip) = std::env::var("JVM25_C2_SKIP") {
+            let cls = task.method.class_name.as_str();
+            if skip
+                .split(',')
+                .any(|p| !p.is_empty() && cls.starts_with(p))
+            {
+                return Err(CompileError::new(
+                    FailureReason::Unsupported,
+                    format!("class {} excluded by JVM25_C2_SKIP", cls),
+                    CompLevel::FullOptimization,
+                ));
+            }
+        }
         let descriptor = task.method.descriptor.as_str();
         if !crate::share::jitruntime::signature_supported(descriptor.as_bytes(), method.is_static())
         {

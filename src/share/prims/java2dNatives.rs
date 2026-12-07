@@ -1301,11 +1301,32 @@ pub(crate) fn dispatch<'a>(
         | (b"sun/font/FreetypeFontScaler", b"initIDs")
         | (b"sun/font/FontManagerNativeLibrary", b"initIDs") => Ok(Some(Value::Null)),
 
-        // StrikeCache pointer frees — our glyph pointers are null/heap-free
-        (b"sun/font/StrikeCache", b"freeIntPointer")
-        | (b"sun/font/StrikeCache", b"freeLongPointer")
-        | (b"sun/font/StrikeCache", b"freeIntMemory")
-        | (b"sun/font/StrikeCache", b"freeLongMemory") => Ok(Some(Value::Null)),
+        // StrikeCache pointer frees — release GlyphInfo blocks allocated by
+        // awtWinNatives::glyph_image_from_windows (lcdglyph.c port).
+        (b"sun/font/StrikeCache", b"freeLongPointer") => {
+            let p = match arguments.get(0).copied().unwrap_or(Value::Null) {
+                Value::Long(v) => v as usize, _ => 0,
+            };
+            if p != 0 { crate::share::prims::awtWinNatives::glyph_image_free_pub(p); }
+            Ok(Some(Value::Null))
+        }
+        (b"sun/font/StrikeCache", b"freeIntPointer") => Ok(Some(Value::Null)),
+        (b"sun/font/StrikeCache", b"freeLongMemory") => {
+            // (long[] glyphPtrs, long pContext) — free each glyph block.
+            if let Value::PrimitiveArray(h) = arguments.get(0).copied().unwrap_or(Value::Null) {
+                let ptrs: Vec<i64> = {
+                    let arrays = loader.arrays.borrow();
+                    match arrays.get(h) {
+                        Some(TypeArrayOop::Long(v)) => v.clone(),
+                        Some(TypeArrayOop::Int(v)) => v.iter().map(|&x| x as i64).collect(),
+                        _ => Vec::new(),
+                    }
+                };
+                for p in ptrs { if p != 0 { crate::share::prims::awtWinNatives::glyph_image_free_pub(p as usize); } }
+            }
+            Ok(Some(Value::Null))
+        }
+        (b"sun/font/StrikeCache", b"freeIntMemory") => Ok(Some(Value::Null)),
         (b"sun/font/StrikeCache", b"getInvisibleGlyphPtr") => {
             // Sentinel "invisible glyph" pointer — stable nonzero address.
             static INVISIBLE: [u8; 64] = [0; 64];
@@ -1345,8 +1366,20 @@ pub(crate) fn dispatch<'a>(
         (b"sun/font/SunLayoutEngine", b"disposeFace") => Ok(Some(Value::Null)),
         (b"sun/font/SunLayoutEngine", b"shape") => Ok(Some(Value::Int(0))),
 
-        // FileFontStrike GDI glyph path → null ⇒ Java falls back to fileFont scaler
-        (b"sun/font/FileFontStrike", b"_getGlyphImageFromWindows") => Ok(Some(Value::Long(0))),
+        // FileFontStrike GDI glyph path — lcdglyph.c port (awtWinNatives).
+        // (String family, int style, int size, int glyphCode, boolean fm, int fontDataSize)
+        (b"sun/font/FileFontStrike", b"_getGlyphImageFromWindows") => {
+            let family = crate::share::prims::stringNatives::string(
+                loader, arguments.get(1).copied().unwrap_or(Value::Null))
+                .ok().flatten().map(|c| c.into_owned()).unwrap_or_default();
+            let style = i32_arg(arguments, 2);
+            let size = i32_arg(arguments, 3);
+            let glyph = i32_arg(arguments, 4);
+            let fm = matches!(arguments.get(5), Some(Value::Int(1)) | Some(Value::Long(1)));
+            let font_data_size = i32_arg(arguments, 6);
+            Ok(Some(Value::Long(crate::share::prims::awtWinNatives::glyph_image_from_windows_pub(
+                &family, style, size, glyph, fm, font_data_size))))
+        }
 
         // ---- WGL / OpenGL pipeline ----
         (b"sun/java2d/opengl/WGLGraphicsConfig", b"initWGL") => {

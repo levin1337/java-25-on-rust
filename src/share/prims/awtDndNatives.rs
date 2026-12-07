@@ -63,6 +63,7 @@ unsafe extern "system" {
         ppv: *mut usize,
     ) -> i32;
     // shell32
+    #[link_name = "SHCreateStreamOnFileW"]
     fn SHCreateStreamOnFile(path: *const u16, mode: u32, ppstm: *mut usize) -> i32;
     fn SHGetFolderPathA(
         hwnd: *mut c_void,

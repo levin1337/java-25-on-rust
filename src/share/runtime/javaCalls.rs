@@ -312,12 +312,14 @@ pub fn mainClass<'a>(
                 std::sync::atomic::Ordering::Relaxed
             )
         );
-        eprintln!(
-            "[phase]   native_nanos={}",
-            crate::share::interpreter::bytecodeInterpreter::NATIVE_NANOS.load(
-                std::sync::atomic::Ordering::Relaxed
-            )
-        );
+        if crate::share::prims::nativeLookup::profile_enabled() {
+            eprintln!(
+                "[phase]   native_nanos={}",
+                crate::share::interpreter::bytecodeInterpreter::NATIVE_NANOS.load(
+                    std::sync::atomic::Ordering::Relaxed
+                )
+            );
+        }
     }
     let mut encoded = Vec::with_capacity(name.len());
     for unit in name.encode_utf16() {

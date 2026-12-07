@@ -443,6 +443,40 @@ fn latin1Character<'a>(
     Some(Value::Int(value))
 }
 
+fn bit_set_get<'a>(
+    loader: &ClassLoader<'a>,
+    klass: &InstanceKlass<'a>,
+    args: &[Value<'a>],
+) -> Option<Value<'a>> {
+    let [Value::Object(handle), Value::Int(bit)] = args else {
+        return None;
+    };
+    let bit = usize::try_from(*bit).ok()?;
+    let word = bit / 64;
+    let words_in_use = klass.instanceField(b"wordsInUse", b"I").ok()?;
+    let words = klass.instanceField(b"words", b"[J").ok()?;
+    let array_handle = {
+        let objects = loader.borrow_objects();
+        let object = objects.get(*handle)?;
+        let Value::Int(in_use) = *object.fields.get(words_in_use)? else {
+            return None;
+        };
+        if word >= usize::try_from(in_use).ok()? {
+            return Some(Value::Int(0));
+        }
+        let Value::PrimitiveArray(array_handle) = *object.fields.get(words)? else {
+            return None;
+        };
+        array_handle
+    };
+    let arrays = loader.arrays.borrow();
+    let TypeArrayOop::Long(words) = arrays.get(array_handle)? else {
+        return None;
+    };
+    let bits = *words.get(word)? as u64;
+    Some(Value::Int(i32::from(bits & (1u64 << (bit % 64)) != 0)))
+}
+
 pub(crate) fn invokeInstance<'a>(
     loader: &ClassLoader<'a>,
     klass: &InstanceKlass<'a>,
@@ -451,6 +485,7 @@ pub(crate) fn invokeInstance<'a>(
     args: &[Value<'a>],
 ) -> Option<Value<'a>> {
     match (klass.class.name, name, descriptor) {
+        (b"java/util/BitSet", b"get", b"(I)Z") => bit_set_get(loader, klass, args),
         (b"java/lang/CharacterDataLatin1", _, _) => {
             latin1Character(loader, klass, name, descriptor, args)
         }

@@ -233,6 +233,13 @@ impl<'a> X86Emitter<'a> {
 
     pub fn emit(&mut self) -> Result<EmitResult, BackendError> {
         self.emit_prologue()?;
+        // A block that is both method entry and a merge point (a
+        // backward branch to bci 0) has a synthetic `Start` predecessor
+        // with no emitting block, so its phi inputs would never be
+        // staged.  Emit those moves here, before the entry block's
+        // label: the entry path falls through them while backedges
+        // jump to the label and skip them.
+        self.emit_entry_phi_moves()?;
         for &b in &self.order.clone() {
             self.block_offsets.insert(b, self.buf.position());
             if self.schedule.blocks[b].loop_header && self.options.emit_safepoints {
@@ -510,6 +517,29 @@ impl<'a> X86Emitter<'a> {
     }
 
     // ---- phi copies --------------------------------------------------------
+
+    /// Emits phi moves for the synthetic `Start` predecessor of the
+    /// entry block, if that block is a merge point.  See `emit`.
+    fn emit_entry_phi_moves(&mut self) -> Result<(), BackendError> {
+        for (b, blk) in self.schedule.blocks.iter().enumerate() {
+            let entry = blk.entry;
+            if self.gvn.node(entry).op == Opcode::Region
+                && region_pred_index(self.gvn, entry, self.gvn.start).is_some()
+            {
+                if std::env::var_os("JVM25_PHI_DEBUG").is_some() {
+                    eprintln!(
+                        "[entry-phi] block={} region={} preds={} phis={}",
+                        b,
+                        entry,
+                        self.gvn.node(entry).inputs.len(),
+                        phis_of_region(self.gvn, entry).len()
+                    );
+                }
+                return self.emit_phi_moves(b, b, self.gvn.start);
+            }
+        }
+        Ok(())
+    }
 
     fn emit_phi_moves(
         &mut self,

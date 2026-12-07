@@ -1322,10 +1322,42 @@ unsafe extern "system" fn jni_find_class(
 }
 
 unsafe extern "system" fn jni_from_reflected_method(
-    _env: *mut NativeEnvironment,
-    _method: JniObject,
+    env: *mut NativeEnvironment,
+    method: JniObject,
 ) -> JniMethodID {
-    ptr::null_mut()
+    let resolve = || -> Option<JniMethodID> {
+        let loader = unsafe { vm_of(env) }?.class_loader()?;
+        let Oop::Instance(handle) = resolve_oop(env, method).ok()? else {
+            return None;
+        };
+        let (declaring, slot) = {
+            let objects = loader.borrow_objects();
+            let object = objects.get(handle)?;
+            if !matches!(
+                object.klass.class.name,
+                b"java/lang/reflect/Method" | b"java/lang/reflect/Constructor"
+            ) {
+                return None;
+            }
+            let class_slot = object.klass.instanceField(b"clazz", b"Ljava/lang/Class;").ok()?;
+            let method_slot = object.klass.instanceField(b"slot", b"I").ok()?;
+            let Value::ClassMirror(declaring) = *object.fields.get(class_slot)? else {
+                return None;
+            };
+            let slot = usize::try_from(object.fields.get(method_slot)?.int().ok()?).ok()?;
+            (declaring, slot)
+        };
+        let klass = loader.load(declaring).ok()?;
+        let member = klass.class.methods.get(slot)?;
+        Some(register_method_id(
+            env,
+            klass.class.name.to_vec(),
+            member.name.to_vec(),
+            member.descriptor.to_vec(),
+            member.accessFlags & 0x0008 != 0,
+        ))
+    };
+    resolve().unwrap_or(ptr::null_mut())
 }
 
 unsafe extern "system" fn jni_from_reflected_field(

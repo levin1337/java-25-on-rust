@@ -11,6 +11,8 @@ mod crash_handler {
     use std::ffi::c_void;
 
     const EXCEPTION_ACCESS_VIOLATION: u32 = 0xC000_0005;
+    const EXCEPTION_ILLEGAL_INSTRUCTION: u32 = 0xC000_001D;
+    const EXCEPTION_STACK_OVERFLOW: u32 = 0xC000_00FD;
     const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
 
     #[repr(C)]
@@ -40,9 +42,12 @@ mod crash_handler {
                 return EXCEPTION_CONTINUE_SEARCH;
             }
             let record = &*record_ptr;
-            if record.code != EXCEPTION_ACCESS_VIOLATION {
-                return EXCEPTION_CONTINUE_SEARCH;
-            }
+            let kind = match record.code {
+                EXCEPTION_ACCESS_VIOLATION => "AV",
+                EXCEPTION_ILLEGAL_INSTRUCTION => "ILL",
+                EXCEPTION_STACK_OVERFLOW => "SOF",
+                _ => return EXCEPTION_CONTINUE_SEARCH,
+            };
             let rip = record.address as usize;
             let access = record.params.get(1).copied().unwrap_or(0);
             let rw = record.params.first().copied().unwrap_or(0);
@@ -60,13 +65,59 @@ mod crash_handler {
             } else {
                 "non-jit code".to_string()
             };
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn GetCurrentThreadId() -> u32;
+            }
+            let tid = unsafe { GetCurrentThreadId() };
+            let mut stk = String::new();
+            if !(*pointers).context.is_null() {
+                let ctx = (*pointers).context as *const u64;
+                let rsp = unsafe { *ctx.add(0x98 / 8) } as *const u64;
+                let mut seen = std::collections::HashSet::new();
+                for i in 0..512usize {
+                    let v = unsafe { *rsp.add(i) };
+                    if let Some(nm) = cache.find_any_nmethod_at(v as usize) {
+                        let key = (nm.code_begin(), v as usize - nm.code_begin());
+                        if seen.insert(key) {
+                            stk.push_str(&format!(
+                                " jit:{}#{}.{:+#x}",
+                                nm.method_holder(),
+                                nm.method_name(),
+                                v as usize - nm.code_begin()
+                            ));
+                            if seen.len() == 1 {
+                                // Dump the ~48 bytes before the return
+                                // address: the stub-call arg setup.
+                                let start = (v as usize).saturating_sub(48);
+                                let mut hex = String::new();
+                                for k in 0..48usize {
+                                    let b = unsafe { *((start + k) as *const u8) };
+                                    hex.push_str(&format!("{b:02x}"));
+                                }
+                                stk.push_str(&format!(" code@{start:#x}={hex}"));
+                            }
+                        }
+                    } else if (0x7ff0_0000_0000..0x8000_0000_0000).contains(&v)
+                        && stk.matches("0x").count() < 8
+                    {
+                        stk.push_str(&format!(" {v:#x}"));
+                    }
+                    if stk.len() > 900 {
+                        break;
+                    }
+                }
+            }
             eprintln!(
-                "[crash] AV rip={rip:#x} {}={access:#x} -> {where_}",
+                "[crash] {kind} tid={tid} rip={rip:#x} {}={access:#x} -> {where_} stk:{stk}",
                 if rw == 0 { "read" } else { "write" }
             );
             let _ = std::fs::write(
-                r"D:\jvm25-rust\crash.log",
-                format!("rip={rip:#x} rw={rw} access={access:#x} {where_}\n"),
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(|d| d.join("crash.log")))
+                    .unwrap_or_else(|| "crash.log".into()),
+                format!("{kind} rip={rip:#x} rw={rw} access={access:#x} {where_}\n"),
             );
         }
         EXCEPTION_CONTINUE_SEARCH
@@ -342,10 +393,14 @@ fn main() -> ExitCode {
             .map(|s| s.to_string())
             .or_else(|| info.payload().downcast_ref::<String>().cloned())
             .unwrap_or_else(|| "non-string panic".to_string());
+        let panic_path = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("panic.log")))
+            .unwrap_or_else(|| "panic.log".into());
         if let Ok(mut file) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(r"D:\jvm25-rust\panic.log")
+            .open(&panic_path)
         {
             use std::io::Write;
             // Never touch std::thread::current() here: it panics after a

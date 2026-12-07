@@ -14,7 +14,7 @@
 use super::classFileParser::{decodeString, encodeModifiedUtf8};
 use std::io::{self, Error};
 
-pub const COMPRESSED_RESOURCE_MAGIC: u32 = 0xCAFE_FFFA;
+pub const COMPRESSED_RESOURCE_MAGIC: u32 = 0xCAFE_FAFA;
 pub const COMPRESSED_RESOURCE_HEADER_SIZE: usize = 29;
 
 const TAG_EXTERNALIZED_STRING: u8 = 23;
@@ -44,7 +44,7 @@ const SIZES: [usize; 21] = [
     0, // 14 unused
     3, // 15 CONSTANT_MethodHandle
     2, // 16 CONSTANT_MethodType
-    0, // 17 CONSTANT_Dynamic (not supported by compact-cp)
+    4, // 17 CONSTANT_Dynamic
     4, // 18 CONSTANT_InvokeDynamic
     2, // 19 CONSTANT_Module
     2, // 20 CONSTANT_Package
@@ -88,6 +88,9 @@ pub fn decompress_resource<P: StringsProvider>(
     provider: &P,
     mut content: Vec<u8>,
 ) -> io::Result<Vec<u8>> {
+    if CompressedResourceHeader::read(&content).is_none() {
+        return Err(Error::other("Invalid compressed JImage resource header"));
+    }
     while let Some(header) = CompressedResourceHeader::read(&content) {
         let plugin = provider
             .get_string(header.decompressor_name_offset)
@@ -227,16 +230,18 @@ fn decompress_compact_cp<P: StringsProvider>(provider: &P, content: &[u8]) -> io
 
     // Copy magic + version header (8 bytes) and constant pool count.
     out.extend_from_slice(stream.take(8)?);
-    let count = usize::from(stream.u16()?);
-    out.extend_from_slice(&count.to_be_bytes()[..2]);
+    let count = stream.u16()?;
+    out.extend_from_slice(&count.to_be_bytes());
 
-    let mut index = 1usize;
-    while index < count {
+    let mut index = 1u32;
+    while index < u32::from(count) {
         let tag = stream.u8()?;
         match tag {
             CONSTANT_Utf8 => {
+                let bytes = stream.read_utf_bytes()?;
                 out.push(tag);
-                out.extend_from_slice(&stream.read_utf_bytes()?);
+                out.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+                out.extend_from_slice(&bytes);
             }
             TAG_EXTERNALIZED_STRING => {
                 let string_index = stream.compressed_index()?;

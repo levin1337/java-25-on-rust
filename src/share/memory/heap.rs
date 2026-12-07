@@ -31,7 +31,7 @@ use crate::share::oops::typeArrayOop::TypeArrayOop;
 use parking_lot::{Condvar, Mutex};
 use std::collections::HashSet;
 use std::io;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::ThreadId;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -400,6 +400,10 @@ static GC_STATE: Mutex<GcShared> = Mutex::new(GcShared {
     threads: Vec::new(),
 });
 static GC_CV: Condvar = Condvar::new();
+/// Lock-free mirror of `GcShared::pending` so the per-1024-bytecode
+/// `safepoint()` poll does not have to take `GC_STATE`'s mutex on the
+/// overwhelmingly common no-collection path.
+static GC_PENDING: AtomicBool = AtomicBool::new(false);
 
 // Service threads that never execute Java (compiler threads, the
 // attach listener, the dump watchdog) must not join the stop-the-world
@@ -411,6 +415,10 @@ static GC_CV: Condvar = Condvar::new();
 // fast path, so skipping registration is safe.
 thread_local! {
     static GC_EXEMPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// This thread currently has a live `GC_STATE` registry entry.
+    /// `safepoint()` uses it for the lock-free fast path: once
+    /// registered, a no-collection poll is a single atomic load.
+    static GC_REGISTERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Marks the calling thread as GC-exempt; call once at thread start.
@@ -427,9 +435,14 @@ fn gc_exempt() -> bool {
 #[cfg(test)]
 pub(crate) static GC_TEST_SERIAL: Mutex<()> = Mutex::new(());
 /// Arena slot total after the last completed sweep; collections only run
-/// once the arenas have grown by `SWEEP_THRESHOLD` slots.
+/// once the arenas have grown by a heap-relative margin since the last
+/// sweep (see `collect`).
 static LAST_SWEEP_TOTAL: AtomicUsize = AtomicUsize::new(0);
-const SWEEP_THRESHOLD: usize = 1 << 16;
+/// Floor for the inter-cycle growth margin; the effective threshold is
+/// `max(SWEEP_THRESHOLD_FLOOR, last_sweep_total / SWEEP_GROWTH_DIVISOR)`
+/// so large heaps don't pay an O(heap) mark-sweep every 64K allocations.
+const SWEEP_THRESHOLD_FLOOR: usize = 1 << 16;
+const SWEEP_GROWTH_DIVISOR: usize = 4;
 
 fn entry_mut<'a>(state: &'a mut GcShared, id: ThreadId) -> &'a mut ThreadEntry {
     if let Some(position) = state.threads.iter().position(|entry| entry.id == id) {
@@ -527,7 +540,15 @@ fn snapshot_handles() -> Vec<Handle> {
             }
         }
     });
-    if let Some(loader) = crate::share::runtime::threading::jvm_loader() {
+    // The native-stack scan exists solely for JIT frames, whose tagged
+    // references live only on the machine stack.  With no installed
+    // nmethods — or no compiled frames on this thread — there is
+    // nothing to find; skip the (potentially 64MB) scan entirely.
+    // This runs on every contended `Share` borrow.
+    if crate::share::code::codeCache::CodeCache::global().has_jit_code()
+        && crate::share::jitruntime::runtime::jit_active()
+        && let Some(loader) = crate::share::runtime::threading::jvm_loader()
+    {
         stack_tagged_roots(&loader, &mut out);
     }
     out
@@ -542,24 +563,45 @@ pub fn safepoint() {
     if gc_exempt() {
         return;
     }
+    // Fast path: no collection pending and this thread already has a
+    // registry entry — nothing to do.  An unregistered thread must
+    // still take the slow path once so the collector can see it.
+    if !GC_PENDING.load(Ordering::Relaxed)
+        && GC_REGISTERED.with(|flag| flag.get())
+    {
+        return;
+    }
     let id = crate::share::prims::jniReferences::current_thread_id();
     loop {
+        {
+            let mut state = GC_STATE.lock();
+            if !state.pending {
+                let entry = entry_mut(&mut state, id);
+                entry.safepointed = true;
+                GC_REGISTERED.with(|flag| flag.set(true));
+                if entry.state != ThreadGcState::Blocked {
+                    entry.state = ThreadGcState::Running;
+                    entry.roots = Vec::new();
+                }
+                return;
+            }
+        }
+        // Pending: capture roots without holding the registry lock so
+        // other threads' safepoint traffic is not serialized behind
+        // frame iteration.  Frames cannot change while we sit here.
+        let roots = snapshot_handles();
         let mut state = GC_STATE.lock();
         if !state.pending {
-            let entry = entry_mut(&mut state, id);
-            entry.safepointed = true;
-            if entry.state != ThreadGcState::Blocked {
-                entry.state = ThreadGcState::Running;
-                entry.roots = Vec::new();
-            }
-            return;
+            // The cycle ended while we were snapshotting; loop around
+            // and take the no-pending exit.
+            continue;
         }
-        let roots = snapshot_handles();
         {
             let entry = entry_mut(&mut state, id);
             entry.roots = roots;
             entry.state = ThreadGcState::Quiesced;
             entry.safepointed = true;
+            GC_REGISTERED.with(|flag| flag.set(true));
         }
         if std::env::var_os("JVM25_BLOCKTRACE").is_some() {
             eprintln!("[block] safepoint-park tid={id:?}");
@@ -573,15 +615,22 @@ pub fn safepoint() {
 /// are captured now; while blocked the frames cannot change, so the
 /// snapshot stays valid until `unquiesce`.
 pub fn quiesce() {
-    if gc_exempt() {
+    // With collection disabled the registry is never consulted; skipping
+    // the root snapshot here keeps contended `Share` borrows cheap.
+    if gc_exempt() || heap_gc_mode() == HeapGcMode::NoCollect {
         return;
     }
+    // Snapshot before taking the registry lock: frame iteration must
+    // not serialize every other thread's safepoint/quiesce traffic.
+    // Roots captured slightly early are still valid — this thread's
+    // frames cannot change until it resumes.
+    let roots = snapshot_handles();
     let mut state = GC_STATE.lock();
     let id = crate::share::prims::jniReferences::current_thread_id();
-    let roots = snapshot_handles();
     let entry = entry_mut(&mut state, id);
     entry.roots = roots;
     entry.state = ThreadGcState::Blocked;
+    GC_REGISTERED.with(|flag| flag.set(true));
     GC_CV.notify_all();
 }
 
@@ -605,6 +654,7 @@ pub fn unquiesce() {
                 // again, so keeping it `Running` would stall every
                 // later collection; drop the entry instead.
                 state.threads.remove(position);
+                GC_REGISTERED.with(|flag| flag.set(false));
             }
         }
     }
@@ -615,6 +665,7 @@ pub fn thread_finished() {
     let mut state = GC_STATE.lock();
     let id = crate::share::prims::jniReferences::current_thread_id();
     state.threads.retain(|entry| entry.id != id);
+    GC_REGISTERED.with(|flag| flag.set(false));
     GC_CV.notify_all();
 }
 
@@ -698,8 +749,8 @@ fn arena_total<'a>(loader: &ClassLoader<'a>) -> usize {
 /// The calling thread becomes the collector: it marks the safepoint
 /// pending, parks itself like every other Java thread, waits until all
 /// registered threads are quiesced or blocked, sweeps, then releases
-/// everyone. Collection only runs once the arenas have grown by
-/// `SWEEP_THRESHOLD` slots since the last completed sweep.
+/// everyone. Collection only runs once the arenas have grown by the
+/// heap-relative margin described at `SWEEP_THRESHOLD_FLOOR`.
 pub fn collect<'a>(loader: &ClassLoader<'a>) -> io::Result<()> {
     let mode = heap_gc_mode();
     if mode == HeapGcMode::NoCollect || gc_exempt() {
@@ -710,7 +761,12 @@ pub fn collect<'a>(loader: &ClassLoader<'a>) -> io::Result<()> {
         return Ok(());
     }
     let last = LAST_SWEEP_TOTAL.load(Ordering::Relaxed);
-    if total.saturating_sub(last) < SWEEP_THRESHOLD {
+    // Heap-relative growth margin: collect once the arenas grew by
+    // ~25% of the last post-sweep live size (floor 64K slots).  A flat
+    // threshold makes bootstrap-scale heaps pay a full mark-sweep every
+    // 64K allocations — O(heap) work per O(1) garbage, i.e. quadratic.
+    let margin = SWEEP_THRESHOLD_FLOOR.max(last / SWEEP_GROWTH_DIVISOR);
+    if total.saturating_sub(last) < margin {
         return Ok(());
     }
     collect_cycle(loader, mode, total, gc_workers(mode))
@@ -763,6 +819,7 @@ fn collect_cycle<'a>(
             return Ok(());
         }
         state.pending = true;
+        GC_PENDING.store(true, Ordering::Relaxed);
         state.collector = Some(id);
         // Threads parked for a *previous* cycle are stale: they will
         // re-report at their next safepoint. Blocked threads keep
@@ -805,6 +862,7 @@ fn collect_cycle<'a>(
         let _ = collect_mark_sweep(loader, &frame_roots, workers);
         let mut state = GC_STATE.lock();
         state.pending = false;
+        GC_PENDING.store(false, Ordering::Relaxed);
         state.collector = None;
         for entry in &mut state.threads {
             if entry.state == ThreadGcState::Quiesced {

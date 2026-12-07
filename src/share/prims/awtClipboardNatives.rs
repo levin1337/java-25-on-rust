@@ -47,6 +47,7 @@ unsafe extern "system" {
     fn SelectPalette(dc: *mut c_void, pal: *mut c_void, force: i32) -> *mut c_void;
     fn RealizePalette(dc: *mut c_void) -> i32;
     fn PlayEnhMetaFile(dc: *mut c_void, hemf: *mut c_void, rect: *const RectI) -> i32;
+    #[link_name = "CreateEnhMetaFileW"]
     fn CreateEnhMetaFile(dc: *mut c_void, file: *const u16, rect: *const RectI, desc: *const u16) -> *mut c_void;
     fn CloseEnhMetaFile(dc: *mut c_void) -> *mut c_void;
     fn DeleteEnhMetaFile(h: *mut c_void) -> i32;

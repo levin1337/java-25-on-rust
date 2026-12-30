@@ -69,6 +69,12 @@ impl MethodCompileFlags {
     }
 }
 
+static ACTIVE_COMPILES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn active_compile_count() -> usize {
+    ACTIVE_COMPILES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Resolves a `MethodIdentity` to a live `Method`/`ConstMethod` using the
 /// JVM-wide `ClassLoader`.  The interpreter executes `Code` parsed from
 /// `Member`s; the JIT task model expects HotSpot-style `Method` metadata.
@@ -1200,6 +1206,14 @@ impl CompileBroker {
 
     /// Execute one task through its compiler and install the nmethod.
     pub fn invoke_compiler_on_method(&self, task: &CompileTask) {
+        struct ActiveGuard;
+        impl Drop for ActiveGuard {
+            fn drop(&mut self) {
+                ACTIVE_COMPILES.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        ACTIVE_COMPILES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let _active_guard = ActiveGuard;
         // JVM25_JIT_SKIP: comma-separated substrings; matching method keys
         // are rejected before compilation (debugging miscompiles).
         if let Some(skip) = std::env::var_os("JVM25_JIT_SKIP") {
@@ -1245,6 +1259,13 @@ impl CompileBroker {
         } else {
             task
         };
+        if let Some(m) = task.method_obj.as_ref()
+            && m.bytecodes().contains(&0xc2)
+        {
+            task.set_failure_reason("monitorenter");
+            self.finish_task(task);
+            return;
+        }
         task.mark_started();
         if trace { eprintln!("[jit-stage] compile_method {}", task.method.method_key); }
         let level = task.comp_level();
@@ -1261,15 +1282,46 @@ impl CompileBroker {
             guard.compile_method(task)
         };
 
+        let fallback_to_c2 = matches!(
+            &result,
+            Err(err) if err.reason == FailureReason::Unsupported
+                && !task.comp_level().is_c2()
+                && !task.is_osr
+        );
         match result {
             Ok(outcome) => {
                 self.install_outcome(task, outcome);
             }
             Err(err) => {
+                if task.comp_level().is_c2() && std::env::var_os("JVM25_PROF").is_some() {
+                    eprintln!(
+                        "[c2-fail] {}.{}{}: {} (osr={})",
+                        task.method.class_name.as_str(),
+                        task.method.method_name.as_str(),
+                        task.method.descriptor.as_str(),
+                        err.message,
+                        task.osr_bci(),
+                    );
+                }
                 self.handle_compile_error(task, Some(&err), &err.message);
             }
         }
         self.finish_task(task);
+        if fallback_to_c2 {
+            let _ = self.compile_method_ex(
+                task.method.class_name.clone(),
+                task.method.method_name.clone(),
+                task.method.descriptor.clone(),
+                CompileTask::INVOCATION_ENTRY_BCI,
+                CompLevel::FullOptimization,
+                0,
+                CompileReason::ReasonTiered,
+                false,
+                MethodCompileFlags::default(),
+                task.profile_key,
+                None,
+            );
+        }
     }
 
     /// Install a successful CompileOutcome as an nmethod in the CodeCache.
@@ -1696,12 +1748,17 @@ impl CompileBroker {
         let no_osr = std::env::var_os("JVM25_NO_OSR").is_some();
         if !no_osr && let Some((level, bci)) = actions.osr_compile {
             let bci = osr_bci_hint.unwrap_or(bci);
+            let osr_level = if osr_frame.is_some() && !level.is_c2() {
+                CompLevel::FullOptimization
+            } else {
+                level
+            };
             if let Some(t) = self.compile_method_ex(
                 class_name.clone(),
                 method_name.clone(),
                 descriptor.clone(),
                 bci,
-                level,
+                osr_level,
                 hot_count,
                 CompileReason::ReasonTiered,
                 blocking,

@@ -155,24 +155,38 @@ impl<T> Share<T> {
         let guard = match self.inner.try_lock() {
             Some(guard) => guard,
             None => {
-                self.report_long_hold();
-                if traceBlocking() {
-                    eprintln!(
-                        "[block] share-borrow-wait tid={} holder={} share={:p}<{}>{} frame={}",
-                        os_tid(),
-                        self.holder.load(Ordering::Relaxed),
-                        self,
-                        std::any::type_name::<T>(),
-                        self.holder_desc(),
-                        crate::share::interpreter::bytecodeInterpreter::current_frame()
-                    );
+                let mut spun = None;
+                if !crate::share::memory::heap::is_gc_pending() {
+                    for _ in 0..64 {
+                        std::hint::spin_loop();
+                        if let Some(guard) = self.inner.try_lock() {
+                            spun = Some(guard);
+                            break;
+                        }
+                    }
                 }
-                // Parked on a VM-internal mutex: register as GC-blocked so
-                // a pending collection neither deadlocks nor misses roots.
-                crate::share::memory::heap::quiesce();
-                let guard = self.inner.lock();
-                crate::share::memory::heap::unquiesce();
-                guard
+                if let Some(guard) = spun {
+                    guard
+                } else {
+                    self.report_long_hold();
+                    if traceBlocking() {
+                        eprintln!(
+                            "[block] share-borrow-wait tid={} holder={} share={:p}<{}>{} frame={}",
+                            os_tid(),
+                            self.holder.load(Ordering::Relaxed),
+                            self,
+                            std::any::type_name::<T>(),
+                            self.holder_desc(),
+                            crate::share::interpreter::bytecodeInterpreter::current_frame()
+                        );
+                    }
+                    // Parked on a VM-internal mutex: register as GC-blocked so
+                    // a pending collection neither deadlocks nor misses roots.
+                    crate::share::memory::heap::quiesce();
+                    let guard = self.inner.lock();
+                    crate::share::memory::heap::unquiesce();
+                    guard
+                }
             }
         };
         if guard.borrows.get() < 0 {
@@ -198,22 +212,36 @@ impl<T> Share<T> {
         let guard = match self.inner.try_lock() {
             Some(guard) => guard,
             None => {
-                self.report_long_hold();
-                if traceBlocking() {
-                    eprintln!(
-                        "[block] share-borrowmut-wait tid={} holder={} share={:p}<{}>{} frame={}",
-                        os_tid(),
-                        self.holder.load(Ordering::Relaxed),
-                        self,
-                        std::any::type_name::<T>(),
-                        self.holder_desc(),
-                        crate::share::interpreter::bytecodeInterpreter::current_frame()
-                    );
+                let mut spun = None;
+                if !crate::share::memory::heap::is_gc_pending() {
+                    for _ in 0..64 {
+                        std::hint::spin_loop();
+                        if let Some(guard) = self.inner.try_lock() {
+                            spun = Some(guard);
+                            break;
+                        }
+                    }
                 }
-                crate::share::memory::heap::quiesce();
-                let guard = self.inner.lock();
-                crate::share::memory::heap::unquiesce();
-                guard
+                if let Some(guard) = spun {
+                    guard
+                } else {
+                    self.report_long_hold();
+                    if traceBlocking() {
+                        eprintln!(
+                            "[block] share-borrowmut-wait tid={} holder={} share={:p}<{}>{} frame={}",
+                            os_tid(),
+                            self.holder.load(Ordering::Relaxed),
+                            self,
+                            std::any::type_name::<T>(),
+                            self.holder_desc(),
+                            crate::share::interpreter::bytecodeInterpreter::current_frame()
+                        );
+                    }
+                    crate::share::memory::heap::quiesce();
+                    let guard = self.inner.lock();
+                    crate::share::memory::heap::unquiesce();
+                    guard
+                }
             }
         };
         if guard.borrows.get() != 0 {

@@ -3,6 +3,7 @@ use super::objLayout::ObjLayoutMode;
 use crate::share::interpreter::bytecodeInterpreter::Value;
 use std::io::{self, Error};
 
+#[repr(C)]
 pub struct ObjArrayOop<'a> {
     pub base: ArrayOopDesc,
     pub elements: Vec<Value<'a>>,
@@ -10,6 +11,30 @@ pub struct ObjArrayOop<'a> {
 }
 
 impl<'a> ObjArrayOop<'a> {
+    /// Returns `(oop_size, elements_ptr_offset, elements_len_offset)` for inline JIT array access.
+    pub fn fast_array_layout() -> (usize, usize, usize) {
+        let mut dummy: Vec<Value<'static>> = Vec::with_capacity(4);
+        dummy.push(Value::Null);
+        let ptr_val = dummy.as_ptr() as usize;
+        let len_val = dummy.len();
+        let base = &dummy as *const Vec<Value<'static>> as *const usize;
+        let mut ptr_off = None;
+        let mut len_off = None;
+        for i in 0..3 {
+            let w = unsafe { *base.add(i) };
+            if w == ptr_val {
+                ptr_off = Some(i * std::mem::size_of::<usize>());
+            } else if w == len_val {
+                len_off = Some(i * std::mem::size_of::<usize>());
+            }
+        }
+        let elem_off = std::mem::offset_of!(ObjArrayOop<'static>, elements);
+        (
+            std::mem::size_of::<ObjArrayOop<'static>>(),
+            elem_off + ptr_off.expect("Vec ptr not found"),
+            elem_off + len_off.expect("Vec len not found"),
+        )
+    }
     pub fn new(length: i32) -> io::Result<Self> {
         Self::withComponent(length, b"java/lang/Object")
     }

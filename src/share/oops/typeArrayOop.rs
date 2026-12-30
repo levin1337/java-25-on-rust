@@ -3,15 +3,44 @@ use super::objLayout::ObjLayoutMode;
 use std::io::{self, Error};
 
 #[derive(Debug, Clone)]
+#[repr(C, u8)]
 pub enum TypeArrayOop {
-    Boolean(Vec<u8>),
-    Char(Vec<u16>),
-    Float(Vec<f32>),
-    Double(Vec<f64>),
-    Byte(Vec<i8>),
-    Short(Vec<i16>),
-    Int(Vec<i32>),
-    Long(Vec<i64>),
+    Boolean(Vec<u8>) = 0,
+    Char(Vec<u16>) = 1,
+    Float(Vec<f32>) = 2,
+    Double(Vec<f64>) = 3,
+    Byte(Vec<i8>) = 4,
+    Short(Vec<i16>) = 5,
+    Int(Vec<i32>) = 6,
+    Long(Vec<i64>) = 7,
+}
+
+impl TypeArrayOop {
+    /// Returns `(oop_size, vec_ptr_offset, vec_len_offset)` for inline JIT array access.
+    pub fn fast_array_layout() -> (usize, usize, usize) {
+        let mut dummy: Vec<u32> = Vec::with_capacity(4);
+        dummy.push(1);
+        let ptr_val = dummy.as_ptr() as usize;
+        let len_val = dummy.len();
+        let base = &dummy as *const Vec<u32> as *const usize;
+        let mut ptr_off = None;
+        let mut len_off = None;
+        for i in 0..3 {
+            let w = unsafe { *base.add(i) };
+            if w == ptr_val {
+                ptr_off = Some(i * std::mem::size_of::<usize>());
+            } else if w == len_val {
+                len_off = Some(i * std::mem::size_of::<usize>());
+            }
+        }
+        // In #[repr(C, u8)] enum with 8-byte aligned Vec payload, payload starts at offset 8.
+        let payload_off = std::mem::size_of::<usize>();
+        (
+            std::mem::size_of::<TypeArrayOop>(),
+            payload_off + ptr_off.expect("Vec ptr not found"),
+            payload_off + len_off.expect("Vec len not found"),
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

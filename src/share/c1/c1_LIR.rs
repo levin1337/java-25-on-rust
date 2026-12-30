@@ -103,6 +103,8 @@ pub enum RuntimeStub {
     /// constant-pool index passed in the opcode slot and invokes the
     /// linked target with the marshalled arguments.
     InvokeDynamic,
+    /// `ldc`/`ldc_w` for reference constants (String/Class).
+    Ldc,
 }
 
 /// Resolved constant-pool site passed to JIT runtime stubs.  One

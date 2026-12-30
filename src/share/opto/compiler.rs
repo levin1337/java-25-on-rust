@@ -214,13 +214,14 @@ impl AbstractCompiler for C2Compiler {
             std::collections::HashMap::new();
         let mut constants: std::collections::HashMap<u16, super::builder::ConstVal> =
             std::collections::HashMap::new();
-        if let Some(loader) = crate::share::runtime::threading::jvm_loader()
-            && let Some(klass) = loader
+        let opt_klass = crate::share::runtime::threading::jvm_loader().and_then(|loader| {
+            loader
                 .classes
                 .borrow()
                 .get(task.method.class_name.as_bytes())
                 .cloned()
-        {
+        });
+        if let Some(klass) = opt_klass {
             sites = super::builder::resolve_sites(&klass, bytecode);
             for idx in crate::share::c1::c1_GraphBuilder::ldc_cp_indices(bytecode) {
                 if idx > u16::MAX as u32 {
@@ -241,6 +242,34 @@ impl AbstractCompiler for C2Compiler {
                     }
                     crate::share::classfile::classFileParser::Constant::Double(v) => {
                         super::builder::ConstVal::Double(*v)
+                    }
+                    crate::share::classfile::classFileParser::Constant::String(str_idx) => {
+                        if let Ok(bytes) = klass.utf8(*str_idx) {
+                            let text = String::from_utf8_lossy(bytes).into_owned();
+                            sites.insert(
+                                idx as u16,
+                                super::builder::SiteInfo {
+                                    class: text,
+                                    name: String::new(),
+                                    desc: "Ljava/lang/String;".to_owned(),
+                                },
+                            );
+                        }
+                        continue;
+                    }
+                    crate::share::classfile::classFileParser::Constant::Class(cls_idx) => {
+                        if let Ok(bytes) = klass.utf8(*cls_idx) {
+                            let name = String::from_utf8_lossy(bytes).into_owned();
+                            sites.insert(
+                                idx as u16,
+                                super::builder::SiteInfo {
+                                    class: name,
+                                    name: String::new(),
+                                    desc: "Ljava/lang/Class;".to_owned(),
+                                },
+                            );
+                        }
+                        continue;
                     }
                     _ => continue,
                 };
@@ -299,6 +328,58 @@ impl AbstractCompiler for C2Compiler {
             constants: &constants,
             sites: &sites,
         };
+        let enable_inline_fast = std::env::var_os("JVM25_NO_INLINE_FAST").is_none();
+        let fast_field_layout = if enable_inline_fast {
+            crate::share::runtime::threading::jvm_loader_ref().map(|loader| {
+                let (obj_ptrs_addr, obj_len_addr) = loader.obj_arena_ptrs();
+                let (oop_size, fields_ptr_offset, value_size) =
+                    crate::share::oops::instanceOop::InstanceOop::fast_field_layout();
+                super::codegen::FastFieldLayout {
+                    obj_ptrs_addr,
+                    obj_len_addr,
+                    oop_size,
+                    fields_ptr_offset,
+                    value_size,
+                    cached_idx_offset: std::mem::offset_of!(
+                        crate::share::c1::c1_LIR::StubSite,
+                        cached_field_index
+                    ) as i32,
+                    cached_klass_offset: std::mem::offset_of!(
+                        crate::share::c1::c1_LIR::StubSite,
+                        cached_klass_ptr
+                    ) as i32,
+                }
+            })
+        } else {
+            None
+        };
+        let fast_array_layout = if enable_inline_fast {
+            crate::share::runtime::threading::jvm_loader_ref().map(|loader| {
+                let (arr_ptrs_addr, arr_len_addr) = loader.arr_arena_ptrs();
+                let (obj_arr_ptrs_addr, obj_arr_len_addr) = loader.obj_arr_arena_ptrs();
+                let (type_arr_size, type_arr_ptr_offset, type_arr_len_offset) =
+                    crate::share::oops::typeArrayOop::TypeArrayOop::fast_array_layout();
+                let (obj_arr_size, obj_arr_ptr_offset, obj_arr_len_offset) =
+                    crate::share::oops::objArrayOop::ObjArrayOop::fast_array_layout();
+                super::codegen::FastArrayLayout {
+                    arr_ptrs_addr,
+                    arr_len_addr,
+                    type_arr_size,
+                    type_arr_ptr_offset,
+                    type_arr_len_offset,
+                    obj_arr_ptrs_addr,
+                    obj_arr_len_addr,
+                    obj_arr_size,
+                    obj_arr_ptr_offset,
+                    obj_arr_len_offset,
+                    value_size: std::mem::size_of::<
+                        crate::share::interpreter::bytecodeInterpreter::Value<'static>,
+                    >(),
+                }
+            })
+        } else {
+            None
+        };
         let options = BackendOptions {
             stubs: crate::share::jitruntime::stub_map(),
             stubs_no_unwind: crate::share::jitruntime::stub_map_no_unwind(),
@@ -306,6 +387,9 @@ impl AbstractCompiler for C2Compiler {
             emit_safepoints: true,
             obj_layout: ObjLayoutMode::Uncompressed,
             osr: is_osr,
+            fast_field_layout,
+            fast_array_layout,
+            gc_pending_addr: crate::share::memory::heap::gc_pending_addr(),
         };
         let mut compile = if is_osr {
             let spec = task.osr_frame.as_ref().map(|f| {

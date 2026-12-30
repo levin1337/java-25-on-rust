@@ -1380,20 +1380,11 @@ fn byte_array_access<'a>(
     }
     /// Borrows two distinct arena slots at once.
     fn pair<'b>(
-        arrays: &'b mut [T],
+        arrays: &'b mut crate::share::classfile::classLoader::ChunkedArena<T>,
         a: usize,
         b: usize,
     ) -> Option<(&'b mut T, &'b mut T)> {
-        if a == b {
-            return None;
-        }
-        Some(if a < b {
-            let (left, right) = arrays.split_at_mut(b);
-            (&mut left[a], &mut right[0])
-        } else {
-            let (left, right) = arrays.split_at_mut(a);
-            (&mut right[0], &mut left[b])
-        })
+        arrays.get_two_mut(a, b)
     }
     fn rd_i32(bytes: &[i8], offset: usize, be: bool) -> Option<i32> {
         let s = bytes.get(offset..offset + 4)?;
@@ -1440,7 +1431,7 @@ fn byte_array_access<'a>(
     }
 
     let mut arrays = loader.arrays.borrow_mut();
-    let arrays: &mut [T] = &mut arrays;
+    let arrays = &mut *arrays;
     let done = Ok(Some(Value::Null));
 
     // Bulk converters share the JDK loop shape: `count = ceil(len / elem)`,

@@ -80,7 +80,7 @@ const XMM_POOL: [XMMRegister; 7] = [
 ];
 
 /// Trailing frame slots for operand staging and phi parallel copies.
-pub const TEMP_SLOTS: usize = 8;
+pub const TEMP_SLOTS: usize = 64;
 
 fn block_rpo(blocks: &[super::scheduler::Block], id: usize) -> usize {
     blocks[id].rpo

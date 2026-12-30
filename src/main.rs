@@ -95,11 +95,12 @@ mod crash_handler {
                                 v as usize - nm.code_begin()
                             ));
                             if seen.len() == 1 {
-                                // Dump the ~48 bytes before the return
-                                // address: the stub-call arg setup.
-                                let start = (v as usize).saturating_sub(48);
+                                // Dump up to 48 bytes before the return
+                                // address, clamped to the nmethod's code range.
+                                let start = (v as usize).saturating_sub(48).max(nm.code_begin());
+                                let len = (v as usize).saturating_sub(start).min(48);
                                 let mut hex = String::new();
-                                for k in 0..48usize {
+                                for k in 0..len {
                                     let b = unsafe { *((start + k) as *const u8) };
                                     hex.push_str(&format!("{b:02x}"));
                                 }

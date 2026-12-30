@@ -272,6 +272,165 @@ impl CallSiteKey {
     }
 }
 
+pub(crate) const OBJ_CHUNK_BITS: usize = 12;
+pub(crate) const OBJ_CHUNK_SIZE: usize = 1 << OBJ_CHUNK_BITS;
+pub(crate) const OBJ_MAX_CHUNKS: usize = 16384;
+
+/// Fixed-address chunked arena for `InstanceOop`: slots never move once
+/// allocated, allowing lock-free field and klass reads from JIT stubs
+/// without acquiring `objects`'s `ReentrantMutex`.
+pub(crate) struct ChunkedArena<T> {
+    chunks: Vec<*mut T>,
+    len: usize,
+    flat_ptrs: Arc<Vec<std::sync::atomic::AtomicPtr<T>>>,
+    len_atomic: Arc<AtomicUsize>,
+}
+
+unsafe impl<T: Send> Send for ChunkedArena<T> {}
+unsafe impl<T: Sync> Sync for ChunkedArena<T> {}
+
+impl<T> ChunkedArena<T> {
+    fn new(
+        flat_ptrs: Arc<Vec<std::sync::atomic::AtomicPtr<T>>>,
+        len_atomic: Arc<AtomicUsize>,
+    ) -> Self {
+        Self {
+            chunks: Vec::with_capacity(64),
+            len: 0,
+            flat_ptrs,
+            len_atomic,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, index: usize) -> Option<&T> {
+        if index >= self.len {
+            return None;
+        }
+        let ptr = self.chunks[index >> OBJ_CHUNK_BITS];
+        Some(unsafe { &*ptr.add(index & (OBJ_CHUNK_SIZE - 1)) })
+    }
+
+    #[inline]
+    pub(crate) fn get_mut(&mut self, index: usize) -> Option<&mut T> {
+        if index >= self.len {
+            return None;
+        }
+        let ptr = self.chunks[index >> OBJ_CHUNK_BITS];
+        Some(unsafe { &mut *ptr.add(index & (OBJ_CHUNK_SIZE - 1)) })
+    }
+
+    pub(crate) fn push(&mut self, value: T) {
+        let idx = self.len;
+        let c = idx >> OBJ_CHUNK_BITS;
+        let o = idx & (OBJ_CHUNK_SIZE - 1);
+        if c >= self.chunks.len() {
+            assert!(c < OBJ_MAX_CHUNKS, "ChunkedArena capacity exceeded");
+            let mut v: Vec<std::mem::MaybeUninit<T>> = Vec::with_capacity(OBJ_CHUNK_SIZE);
+            v.resize_with(OBJ_CHUNK_SIZE, std::mem::MaybeUninit::uninit);
+            let ptr = Box::into_raw(v.into_boxed_slice()) as *mut T;
+            self.chunks.push(ptr);
+            self.flat_ptrs[c].store(ptr, Ordering::Release);
+        }
+        let ptr = self.chunks[c];
+        unsafe { ptr.add(o).write(value) };
+        self.len = idx + 1;
+        self.len_atomic.store(self.len, Ordering::Release);
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &T> {
+        (0..self.len).map(move |i| unsafe {
+            &*self.chunks[i >> OBJ_CHUNK_BITS].add(i & (OBJ_CHUNK_SIZE - 1))
+        })
+    }
+
+    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        let len = self.len;
+        let chunks_ptr = self.chunks.as_ptr();
+        (0..len).map(move |i| unsafe {
+            let chunk = *chunks_ptr.add(i >> OBJ_CHUNK_BITS);
+            &mut *chunk.add(i & (OBJ_CHUNK_SIZE - 1))
+        })
+    }
+
+    pub(crate) fn chunk_slices_mut(&mut self) -> Vec<&mut [T]> {
+        let mut out = Vec::with_capacity(self.chunks.len());
+        let mut remaining = self.len;
+        for &ptr in &self.chunks {
+            let n = remaining.min(OBJ_CHUNK_SIZE);
+            if n == 0 {
+                break;
+            }
+            out.push(unsafe { std::slice::from_raw_parts_mut(ptr, n) });
+            remaining -= n;
+        }
+        out
+    }
+
+    pub(crate) fn truncate(&mut self, new_len: usize) {
+        if new_len >= self.len {
+            return;
+        }
+        for i in new_len..self.len {
+            let ptr = self.chunks[i >> OBJ_CHUNK_BITS];
+            unsafe { std::ptr::drop_in_place(ptr.add(i & (OBJ_CHUNK_SIZE - 1))) };
+        }
+        self.len = new_len;
+        self.len_atomic.store(self.len, Ordering::Release);
+    }
+
+    pub(crate) fn get_two_mut(&mut self, a: usize, b: usize) -> Option<(&mut T, &mut T)> {
+        if a >= self.len || b >= self.len || a == b {
+            return None;
+        }
+        let pa = unsafe { self.chunks[a >> OBJ_CHUNK_BITS].add(a & (OBJ_CHUNK_SIZE - 1)) };
+        let pb = unsafe { self.chunks[b >> OBJ_CHUNK_BITS].add(b & (OBJ_CHUNK_SIZE - 1)) };
+        Some((unsafe { &mut *pa }, unsafe { &mut *pb }))
+    }
+}
+
+impl<T> std::ops::Index<usize> for ChunkedArena<T> {
+    type Output = T;
+    #[inline]
+    fn index(&self, index: usize) -> &Self::Output {
+        self.get(index).expect("ChunkedArena index out of bounds")
+    }
+}
+
+impl<T> std::ops::IndexMut<usize> for ChunkedArena<T> {
+    #[inline]
+    fn index_mut(&mut self, index: usize) -> &mut Self::Output {
+        self.get_mut(index).expect("ChunkedArena index out of bounds")
+    }
+}
+
+impl<T> Drop for ChunkedArena<T> {
+    fn drop(&mut self) {
+        for i in 0..self.len {
+            let ptr = self.chunks[i >> OBJ_CHUNK_BITS];
+            unsafe { std::ptr::drop_in_place(ptr.add(i & (OBJ_CHUNK_SIZE - 1))) };
+        }
+        for &ptr in &self.chunks {
+            unsafe {
+                drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                    ptr as *mut std::mem::MaybeUninit<T>,
+                    OBJ_CHUNK_SIZE,
+                )));
+            }
+        }
+    }
+}
+
 pub struct ClassLoader<'a> {
     pub(crate) storage: &'a SyncBump,
     pub(crate) sources: Share<Vec<ClassSource>>,
@@ -283,9 +442,15 @@ pub struct ClassLoader<'a> {
     load_lock: ReentrantMutex<()>,
     pub(crate) bootImage: Option<Share<super::jimage::JImageReader>>,
     pub(crate) systemProperties: Share<HashMap<String, &'a str>>,
-    pub(crate) arrays: Share<Vec<TypeArrayOop>>,
-    pub(crate) objects: Share<Vec<InstanceOop<'a>>>,
-    pub(crate) obj_arrays: Share<Vec<ObjArrayOop<'a>>>,
+    pub(crate) arrays: Share<ChunkedArena<TypeArrayOop>>,
+    pub(crate) arr_ptrs: Arc<Vec<std::sync::atomic::AtomicPtr<TypeArrayOop>>>,
+    pub(crate) arr_len: Arc<AtomicUsize>,
+    pub(crate) objects: Share<ChunkedArena<InstanceOop<'a>>>,
+    pub(crate) obj_ptrs: Arc<Vec<std::sync::atomic::AtomicPtr<InstanceOop<'a>>>>,
+    pub(crate) obj_len: Arc<AtomicUsize>,
+    pub(crate) obj_arrays: Share<ChunkedArena<ObjArrayOop<'a>>>,
+    pub(crate) obj_arr_ptrs: Arc<Vec<std::sync::atomic::AtomicPtr<ObjArrayOop<'a>>>>,
+    pub(crate) obj_arr_len: Arc<AtomicUsize>,
     pub(crate) objects_live: Share<Vec<bool>>,
     pub(crate) arrays_live: Share<Vec<bool>>,
     pub(crate) obj_arrays_live: Share<Vec<bool>>,
@@ -657,6 +822,24 @@ impl<'a> ClassLoader<'a> {
                 path: path.to_path_buf(),
             }
         };
+        let arr_ptrs = Arc::new(
+            (0..OBJ_MAX_CHUNKS)
+                .map(|_| std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()))
+                .collect::<Vec<_>>(),
+        );
+        let arr_len = Arc::new(AtomicUsize::new(0));
+        let obj_ptrs = Arc::new(
+            (0..OBJ_MAX_CHUNKS)
+                .map(|_| std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()))
+                .collect::<Vec<_>>(),
+        );
+        let obj_len = Arc::new(AtomicUsize::new(0));
+        let obj_arr_ptrs = Arc::new(
+            (0..OBJ_MAX_CHUNKS)
+                .map(|_| std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()))
+                .collect::<Vec<_>>(),
+        );
+        let obj_arr_len = Arc::new(AtomicUsize::new(0));
         Ok(Self {
             storage,
             sources: Share::new(vec![source]),
@@ -665,9 +848,15 @@ impl<'a> ClassLoader<'a> {
             load_lock: ReentrantMutex::new(()),
             bootImage: None,
             systemProperties: Share::new(Self::default_system_properties()),
-            arrays: Share::new(Vec::new()),
-            objects: Share::new(Vec::new()),
-            obj_arrays: Share::new(Vec::new()),
+            arrays: Share::new(ChunkedArena::new(Arc::clone(&arr_ptrs), Arc::clone(&arr_len))),
+            arr_ptrs,
+            arr_len,
+            objects: Share::new(ChunkedArena::new(Arc::clone(&obj_ptrs), Arc::clone(&obj_len))),
+            obj_ptrs,
+            obj_len,
+            obj_arrays: Share::new(ChunkedArena::new(Arc::clone(&obj_arr_ptrs), Arc::clone(&obj_arr_len))),
+            obj_arr_ptrs,
+            obj_arr_len,
             objects_live: Share::new(Vec::new()),
             arrays_live: Share::new(Vec::new()),
             obj_arrays_live: Share::new(Vec::new()),
@@ -759,6 +948,24 @@ impl<'a> ClassLoader<'a> {
                 }
             }
         }
+        let arr_ptrs = Arc::new(
+            (0..OBJ_MAX_CHUNKS)
+                .map(|_| std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()))
+                .collect::<Vec<_>>(),
+        );
+        let arr_len = Arc::new(AtomicUsize::new(0));
+        let obj_ptrs = Arc::new(
+            (0..OBJ_MAX_CHUNKS)
+                .map(|_| std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()))
+                .collect::<Vec<_>>(),
+        );
+        let obj_len = Arc::new(AtomicUsize::new(0));
+        let obj_arr_ptrs = Arc::new(
+            (0..OBJ_MAX_CHUNKS)
+                .map(|_| std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()))
+                .collect::<Vec<_>>(),
+        );
+        let obj_arr_len = Arc::new(AtomicUsize::new(0));
         Ok(Self {
             storage,
             sources: Share::new(sources),
@@ -767,9 +974,15 @@ impl<'a> ClassLoader<'a> {
             load_lock: ReentrantMutex::new(()),
             bootImage: None,
             systemProperties: Share::new(Self::default_system_properties()),
-            arrays: Share::new(Vec::new()),
-            objects: Share::new(Vec::new()),
-            obj_arrays: Share::new(Vec::new()),
+            arrays: Share::new(ChunkedArena::new(Arc::clone(&arr_ptrs), Arc::clone(&arr_len))),
+            arr_ptrs,
+            arr_len,
+            objects: Share::new(ChunkedArena::new(Arc::clone(&obj_ptrs), Arc::clone(&obj_len))),
+            obj_ptrs,
+            obj_len,
+            obj_arrays: Share::new(ChunkedArena::new(Arc::clone(&obj_arr_ptrs), Arc::clone(&obj_arr_len))),
+            obj_arr_ptrs,
+            obj_arr_len,
             objects_live: Share::new(Vec::new()),
             arrays_live: Share::new(Vec::new()),
             obj_arrays_live: Share::new(Vec::new()),
@@ -836,21 +1049,117 @@ impl<'a> ClassLoader<'a> {
     }
 
     #[track_caller]
-    pub(crate) fn borrow_objects(&self) -> ShareRef<'_, Vec<InstanceOop<'a>>> {
+    pub(crate) fn borrow_objects(&self) -> ShareRef<'_, ChunkedArena<InstanceOop<'a>>> {
         borrow_trace::note(std::panic::Location::caller());
         self.objects.borrow()
     }
 
     #[track_caller]
-    pub(crate) fn borrow_objects_mut(&self) -> ShareMut<'_, Vec<InstanceOop<'a>>> {
+    pub(crate) fn borrow_objects_mut(&self) -> ShareMut<'_, ChunkedArena<InstanceOop<'a>>> {
         borrow_trace::note(std::panic::Location::caller());
         self.objects.borrow_mut()
+    }
+
+    #[inline]
+    pub(crate) fn obj_arena_ptrs(&self) -> (u64, u64) {
+        (
+            self.obj_ptrs.as_ptr() as u64,
+            Arc::as_ptr(&self.obj_len) as u64,
+        )
+    }
+
+    #[inline]
+    pub(crate) fn arr_arena_ptrs(&self) -> (u64, u64) {
+        (
+            self.arr_ptrs.as_ptr() as u64,
+            Arc::as_ptr(&self.arr_len) as u64,
+        )
+    }
+
+    #[inline]
+    pub(crate) fn obj_arr_arena_ptrs(&self) -> (u64, u64) {
+        (
+            self.obj_arr_ptrs.as_ptr() as u64,
+            Arc::as_ptr(&self.obj_arr_len) as u64,
+        )
+    }
+
+    #[inline]
+    pub(crate) unsafe fn obj_ptr_unchecked(&self, handle: usize) -> Option<*const InstanceOop<'a>> {
+        if handle >= self.obj_len.load(Ordering::Acquire) {
+            return None;
+        }
+        let chunk = self.obj_ptrs[handle >> OBJ_CHUNK_BITS].load(Ordering::Acquire);
+        if chunk.is_null() {
+            return None;
+        }
+        Some(unsafe { chunk.add(handle & (OBJ_CHUNK_SIZE - 1)) as *const InstanceOop<'a> })
+    }
+
+    #[inline]
+    pub(crate) unsafe fn obj_mut_ptr_unchecked(&self, handle: usize) -> Option<*mut InstanceOop<'a>> {
+        if handle >= self.obj_len.load(Ordering::Acquire) {
+            return None;
+        }
+        let chunk = self.obj_ptrs[handle >> OBJ_CHUNK_BITS].load(Ordering::Acquire);
+        if chunk.is_null() {
+            return None;
+        }
+        Some(unsafe { chunk.add(handle & (OBJ_CHUNK_SIZE - 1)) })
+    }
+
+    #[inline]
+    pub(crate) unsafe fn arr_ptr_unchecked(&self, handle: usize) -> Option<*const TypeArrayOop> {
+        if handle >= self.arr_len.load(Ordering::Acquire) {
+            return None;
+        }
+        let chunk = self.arr_ptrs[handle >> OBJ_CHUNK_BITS].load(Ordering::Acquire);
+        if chunk.is_null() {
+            return None;
+        }
+        Some(unsafe { chunk.add(handle & (OBJ_CHUNK_SIZE - 1)) as *const TypeArrayOop })
+    }
+
+    #[inline]
+    pub(crate) unsafe fn arr_mut_ptr_unchecked(&self, handle: usize) -> Option<*mut TypeArrayOop> {
+        if handle >= self.arr_len.load(Ordering::Acquire) {
+            return None;
+        }
+        let chunk = self.arr_ptrs[handle >> OBJ_CHUNK_BITS].load(Ordering::Acquire);
+        if chunk.is_null() {
+            return None;
+        }
+        Some(unsafe { chunk.add(handle & (OBJ_CHUNK_SIZE - 1)) })
+    }
+
+    #[inline]
+    pub(crate) unsafe fn obj_arr_ptr_unchecked(&self, handle: usize) -> Option<*const ObjArrayOop<'a>> {
+        if handle >= self.obj_arr_len.load(Ordering::Acquire) {
+            return None;
+        }
+        let chunk = self.obj_arr_ptrs[handle >> OBJ_CHUNK_BITS].load(Ordering::Acquire);
+        if chunk.is_null() {
+            return None;
+        }
+        Some(unsafe { chunk.add(handle & (OBJ_CHUNK_SIZE - 1)) as *const ObjArrayOop<'a> })
+    }
+
+    #[inline]
+    pub(crate) unsafe fn obj_arr_mut_ptr_unchecked(&self, handle: usize) -> Option<*mut ObjArrayOop<'a>> {
+        if handle >= self.obj_arr_len.load(Ordering::Acquire) {
+            return None;
+        }
+        let chunk = self.obj_arr_ptrs[handle >> OBJ_CHUNK_BITS].load(Ordering::Acquire);
+        if chunk.is_null() {
+            return None;
+        }
+        Some(unsafe { chunk.add(handle & (OBJ_CHUNK_SIZE - 1)) })
     }
 
     fn allocateInArena<T>(
         &self,
         value: T,
-        arena: &Share<Vec<T>>,
+        arena: &Share<ChunkedArena<T>>,
         live: &Share<Vec<bool>>,
         free: &Share<Vec<usize>>,
     ) -> usize {
@@ -871,7 +1180,20 @@ impl<'a> ClassLoader<'a> {
     }
 
     pub(crate) fn alloc_object(&self, object: InstanceOop<'a>) -> usize {
-        self.allocateInArena(object, &self.objects, &self.objects_live, &self.free_objects)
+        self.note_allocation();
+        let reused = self.free_objects.borrow_mut().pop();
+        let mut arena = self.objects.borrow_mut();
+        let mut live = self.objects_live.borrow_mut();
+        if let Some(index) = reused {
+            arena[index] = object;
+            live[index] = true;
+            return index;
+        }
+        let handle = arena.len();
+        arena.push(object);
+        live.push(true);
+        crate::share::memory::heap::note_arena_slot();
+        handle
     }
 
     pub(crate) fn alloc_type_array(&self, array: TypeArrayOop) -> usize {
@@ -1163,7 +1485,10 @@ impl<'a> ClassLoader<'a> {
             )
             .io());
         }
-        let result = match self.loadClass(name) {
+        let result = self.loadClass(name);
+        self.loading.borrow_mut().remove(name);
+        drop(_load_guard);
+        match result {
             Ok(klass) => Ok(klass),
             Err(error) => {
                 let not_found = matches!(
@@ -1179,9 +1504,7 @@ impl<'a> ClassLoader<'a> {
                     Err(error)
                 }
             }
-        };
-        self.loading.borrow_mut().remove(name);
-        result
+        }
     }
 
     /// Registers a Java `ClassLoader` object (by instance handle) that has
@@ -1247,7 +1570,7 @@ impl<'a> ClassLoader<'a> {
                 &call,
                 &mut io::sink(),
             ),
-            Ok(Some(Value::ClassMirror(_)))
+            Ok(Some(Value::ClassMirror(_) | Value::Object(_)))
         )
     }
 

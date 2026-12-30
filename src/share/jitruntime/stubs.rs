@@ -125,7 +125,26 @@ pub fn publish_executable_meta(code: &[u8], reserve: usize, meta: ExecutableMeta
 /// (0 for unknown addresses — conservative rooting then scans
 /// nothing, matching the previous primitive-only behaviour).
 pub fn frame_qwords_for(addr: usize) -> usize {
-    executable_meta(addr).map_or(0, |meta| meta.frame_qwords)
+    thread_local! {
+        static FQ_CACHE: std::cell::RefCell<[(usize, u64, usize); 512]> =
+            const { std::cell::RefCell::new([(0, 0, 0); 512]) };
+    }
+    let epoch = crate::share::oops::methodCounters::compiled_epoch();
+    let slot = (addr >> 4) & 511;
+    let cached = FQ_CACHE.with(|c| {
+        let entry = c.borrow()[slot];
+        if entry.0 == addr && entry.1 == epoch {
+            Some(entry.2)
+        } else {
+            None
+        }
+    });
+    if let Some(qwords) = cached {
+        return qwords;
+    }
+    let qwords = executable_meta(addr).map_or(0, |meta| meta.frame_qwords);
+    FQ_CACHE.with(|c| c.borrow_mut()[slot] = (addr, epoch, qwords));
+    qwords
 }
 
 /// Epilogue offset registered for the nmethod at `addr` (0 = none).
@@ -293,21 +312,166 @@ impl Drop for FrameRoots {
     }
 }
 
+/// Deferred JIT frame root registration: instead of scanning up to 12k
+/// qwords on every `h_call_method` and locking the global `jitFrameRoots`
+/// map twice per call, each thread records `(frame, qwords, args_ptr, n_args)`
+/// in a per-thread `Vec` registered once at thread startup.  GC only scans
+/// these frames if a collection actually fires.
+#[derive(Clone, Copy)]
+struct DeferredJitFrame {
+    frame: u64,
+    qwords: usize,
+    args_ptr: u64,
+    n_args: usize,
+}
+
+struct LocalJitStack {
+    seq: std::sync::atomic::AtomicU64,
+    frames: std::cell::UnsafeCell<Vec<DeferredJitFrame>>,
+    last_nm: std::sync::atomic::AtomicUsize,
+}
+
+unsafe impl Sync for LocalJitStack {}
+
+static DEFERRED_THREAD_STACKS: std::sync::LazyLock<
+    parking_lot::Mutex<Vec<Arc<LocalJitStack>>>,
+> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(Vec::new()));
+
+thread_local! {
+    static LOCAL_JIT_FRAMES: Arc<LocalJitStack> = {
+        let stack = Arc::new(LocalJitStack {
+            seq: std::sync::atomic::AtomicU64::new(0),
+            frames: std::cell::UnsafeCell::new(Vec::with_capacity(64)),
+            last_nm: std::sync::atomic::AtomicUsize::new(0),
+        });
+        DEFERRED_THREAD_STACKS.lock().push(Arc::clone(&stack));
+        stack
+    };
+}
+
+pub(crate) fn set_thread_last_nmethod(addr: usize) {
+    let _ = LOCAL_JIT_FRAMES.try_with(|s| {
+        s.last_nm.store(addr, std::sync::atomic::Ordering::Relaxed);
+    });
+}
+
+struct DeferredFrameGuard {
+    pushed: bool,
+}
+
+impl DeferredFrameGuard {
+    #[inline]
+    fn enter(frame: u64, qwords: usize, args_ptr: u64, n_args: usize) -> Self {
+        if (frame == 0 || qwords == 0) && (n_args == 0 || args_ptr == 0) {
+            return Self { pushed: false };
+        }
+        LOCAL_JIT_FRAMES.with(|stack| {
+            use std::sync::atomic::Ordering;
+            let s = stack.seq.load(Ordering::Relaxed);
+            stack.seq.store(s.wrapping_add(1), Ordering::Release);
+            unsafe {
+                (&mut *stack.frames.get()).push(DeferredJitFrame {
+                    frame,
+                    qwords,
+                    args_ptr,
+                    n_args,
+                });
+            }
+            stack.seq.store(s.wrapping_add(2), Ordering::Release);
+        });
+        Self { pushed: true }
+    }
+}
+
+impl Drop for DeferredFrameGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if self.pushed {
+            let _ = LOCAL_JIT_FRAMES.try_with(|stack| {
+                use std::sync::atomic::Ordering;
+                let s = stack.seq.load(Ordering::Relaxed);
+                stack.seq.store(s.wrapping_add(1), Ordering::Release);
+                unsafe {
+                    (&mut *stack.frames.get()).pop();
+                }
+                stack.seq.store(s.wrapping_add(2), Ordering::Release);
+            });
+        }
+    }
+}
+
+pub(crate) fn visit_deferred_jit_roots(mut visit: impl FnMut(Value<'static>)) {
+    use std::sync::atomic::Ordering;
+    let Some(stacks) = DEFERRED_THREAD_STACKS.try_lock() else {
+        return;
+    };
+    for stack in stacks.iter() {
+        let s1 = stack.seq.load(Ordering::Acquire);
+        if s1 & 1 != 0 {
+            continue;
+        }
+        let snapshot = unsafe { (&*stack.frames.get()).clone() };
+        let s2 = stack.seq.load(Ordering::Acquire);
+        if s1 != s2 {
+            continue;
+        }
+        for f in snapshot.iter() {
+            if f.frame != 0 && f.qwords != 0 {
+                for i in 0..f.qwords {
+                    let addr = f.frame.wrapping_sub(8 + (i as u64) * 8);
+                    let raw = unsafe { (addr as *const u64).read_unaligned() };
+                    if let Some(val) = runtime::frameRoot(raw) {
+                        visit(val);
+                    }
+                }
+            }
+            if f.n_args != 0 && f.args_ptr != 0 {
+                let slice = unsafe { std::slice::from_raw_parts(f.args_ptr as *const u64, f.n_args) };
+                for &raw in slice {
+                    if let Some(val) = runtime::frameRoot(raw) {
+                        visit(val);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Scans `frame_qwords` slots below the JIT `rbp` (`frame`) and pushes
 /// every well-formed tagged reference onto `jitFrameRoots`. Returns
 /// `None` when there is nothing to protect (no loader, empty frame or
 /// no candidate roots) so callers can use `let _roots = ...` cheaply.
 fn frame_roots(loader: &Arc<ClassLoader<'static>>, frame: u64) -> Option<FrameRoots> {
+    frame_roots_with_args(loader, frame, &[])
+}
+
+/// Combined frame + call-argument root registration so `h_call_method`
+/// only acquires `jitFrameRoots` once instead of twice per call.
+fn frame_roots_with_args(
+    loader: &Arc<ClassLoader<'static>>,
+    frame: u64,
+    extra: &[Value<'static>],
+) -> Option<FrameRoots> {
     let qwords = runtime::current_frame_qwords();
-    if frame == 0 || qwords == 0 {
+    if (frame == 0 || qwords == 0) && extra.is_empty() {
         return None;
     }
     let mut roots = ROOT_BUFFER.with(|buffer| std::mem::take(&mut *buffer.borrow_mut()));
-    roots.extend((0..qwords).filter_map(|i| {
-        let addr = frame.wrapping_sub(8 + (i as u64) * 8);
-        let raw = unsafe { (addr as *const u64).read_unaligned() };
-        runtime::frameRoot(raw)
-    }));
+    if frame != 0 && qwords != 0 {
+        roots.extend((0..qwords).filter_map(|i| {
+            let addr = frame.wrapping_sub(8 + (i as u64) * 8);
+            let raw = unsafe { (addr as *const u64).read_unaligned() };
+            runtime::frameRoot(raw)
+        }));
+    }
+    for &v in extra {
+        if matches!(
+            v,
+            Value::Object(_) | Value::ObjectArray(_) | Value::PrimitiveArray(_)
+        ) {
+            roots.push(v);
+        }
+    }
     FrameRoots::register(loader, roots)
 }
 
@@ -334,8 +498,8 @@ fn deopt() -> u64 {
     0
 }
 
-fn loader_or_deopt() -> Option<Arc<ClassLoader<'static>>> {
-    match threading::jvm_loader() {
+fn loader_or_deopt() -> Option<&'static Arc<ClassLoader<'static>>> {
+    match threading::jvm_loader_ref() {
         Some(loader) => Some(loader),
         None => {
             runtime::set_pending_deopt();
@@ -640,11 +804,122 @@ unsafe extern "C" fn h_monitor_exit(obj: u64, _b: u64, _c: u64, _d: u64, frame: 
 /// arg2 the raw value word.  Mirrors the interpreter's ordering:
 /// NPE on null, ICCE on non-object receivers, subclass check against
 /// the field owner, then slot resolution and narrowed store.
+static PROF_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static PROF_GET_FIELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PROF_PUT_FIELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PROF_GET_STATIC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PROF_PUT_STATIC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PROF_CALL_METHOD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PROF_CALL_FAST_HIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PROF_INDY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PROF_ARR_LOAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PROF_ARR_STORE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PROF_NEW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+fn prof_tick(counter: &std::sync::atomic::AtomicU64) {
+    let enabled = *PROF_ENABLED.get_or_init(|| {
+        let on = std::env::var_os("JVM25_PROF").is_some();
+        if on {
+            let _ = std::thread::Builder::new()
+                .name("jvm25-prof".to_string())
+                .spawn(|| {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    let mut secs = 0u64;
+                    let mut prev_att = u64::MAX;
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_secs(5));
+                        secs += 5;
+                        let (att, ok, deopt, thr, unsup) = runtime::jit_stats();
+                        let epoch = crate::share::oops::methodCounters::compiled_epoch();
+                        let (classes, objs) = crate::share::runtime::threading::jvm_loader_ref()
+                            .map(|l| (
+                                l.classes.try_borrow().map(|c| c.len()).unwrap_or(0),
+                                l.obj_len.load(Relaxed),
+                            ))
+                            .unwrap_or((0, 0));
+                        let gc = crate::share::memory::heap::is_gc_pending();
+                        eprintln!(
+                            "[prof @{}s] jit(att={} ok={} deopt={}) epoch={} cls={} obj={} gc={} call={} fast={} indy={} gf={} pf={} gs={} ps={} al={} as={} new={}",
+                            secs,
+                            att, ok, deopt, epoch, classes, objs, gc,
+                            PROF_CALL_METHOD.load(Relaxed),
+                            PROF_CALL_FAST_HIT.load(Relaxed),
+                            PROF_INDY.load(Relaxed),
+                            PROF_GET_FIELD.load(Relaxed),
+                            PROF_PUT_FIELD.load(Relaxed),
+                            PROF_GET_STATIC.load(Relaxed),
+                            PROF_PUT_STATIC.load(Relaxed),
+                            PROF_ARR_LOAD.load(Relaxed),
+                            PROF_ARR_STORE.load(Relaxed),
+                            PROF_NEW.load(Relaxed),
+                        );
+                        if att == prev_att {
+                            let (icalls, ilast) = crate::share::interpreter::bytecodeInterpreter::interp_prof_snapshot();
+                            let comp_act = crate::share::compiler::compileBroker::active_compile_count();
+                            let jit_addr = runtime::last_jit_addr();
+                            let jit_name = if jit_addr != 0 {
+                                crate::share::code::codeCache::CodeCache::global()
+                                    .find_nmethod_at_address(jit_addr)
+                                    .map(|m| format!("{}.{}", m.method_holder(), m.method_name()))
+                                    .unwrap_or_else(|| format!("{jit_addr:#x}"))
+                            } else {
+                                "none".to_string()
+                            };
+                            eprintln!("[prof-stall] comp={comp_act} icalls={icalls} interp={ilast} jit={jit_name}");
+                            if let Some(stacks) = DEFERRED_THREAD_STACKS.try_lock() {
+                                for (idx, st) in stacks.iter().enumerate() {
+                                    let lnm = st.last_nm.load(std::sync::atomic::Ordering::Relaxed);
+                                    let s1 = st.seq.load(std::sync::atomic::Ordering::Acquire);
+                                    let (len, top_frame) = if s1 & 1 == 0 {
+                                        let len = unsafe { (&*st.frames.get()).len() };
+                                        let tf = unsafe { (&*st.frames.get()).last().map(|f| f.frame).unwrap_or(0) };
+                                        (len, tf)
+                                    } else {
+                                        (0, 0)
+                                    };
+                                    let nm_name = if lnm != 0 {
+                                        crate::share::code::codeCache::CodeCache::global()
+                                            .find_nmethod_at_address(lnm)
+                                            .map(|m| format!("{}.{}", m.method_holder(), m.method_name()))
+                                            .unwrap_or_else(|| format!("{lnm:#x}"))
+                                    } else {
+                                        "idle".to_string()
+                                    };
+                                    if lnm != 0 || len > 0 {
+                                        eprintln!("[prof-stk] #{idx} depth={len} frame={top_frame:#x} cur={nm_name}");
+                                    }
+                                }
+                            }
+                            if let Some(l) = crate::share::runtime::threading::jvm_loader_ref()
+                                && let Some(ts) = l.java_threads.try_borrow()
+                            {
+                                for t in ts.values() {
+                                    if t.state != crate::share::runtime::threading::ThreadState::Finished {
+                                        eprintln!("[prof-thr] tid={} {:?} wait={:?}", t.tid, t.state, t.waiting_on);
+                                    }
+                                }
+                            }
+                        }
+                        prev_att = att;
+                        let _ = (thr, unsup);
+                    }
+                });
+        }
+        on
+    });
+    if enabled {
+        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 unsafe extern "C" fn h_get_field(obj: u64, site_ptr: u64, _c: u64, _d: u64, frame: u64) -> u64 {
+    prof_tick(&PROF_GET_FIELD);
     instanceFieldAccess(obj, site_ptr, None, frame)
 }
 
 unsafe extern "C" fn h_put_field(obj: u64, site_ptr: u64, value: u64, _d: u64, frame: u64) -> u64 {
+    prof_tick(&PROF_PUT_FIELD);
     instanceFieldAccess(obj, site_ptr, Some(value), frame)
 }
 
@@ -753,10 +1028,10 @@ fn instanceFieldAccess(obj: u64, sitePtr: u64, stored: Option<u64>, frame: u64) 
     let cached_klass = site.cached_klass_ptr.load(std::sync::atomic::Ordering::Relaxed);
 
     if let Some(raw) = stored {
-        let mut objects = loader.borrow_objects_mut();
-        let Some(object) = objects.get_mut(handle) else {
+        let Some(obj_ptr) = (unsafe { loader.obj_mut_ptr_unchecked(handle) }) else {
             return deopt();
         };
+        let object = unsafe { &mut *obj_ptr };
         let klass_ptr = Arc::as_ptr(&object.klass) as usize;
         if klass_ptr != cached_klass {
             let okey = (owner.as_ptr() as usize, owner.len());
@@ -770,7 +1045,6 @@ fn instanceFieldAccess(obj: u64, sitePtr: u64, stored: Option<u64>, frame: u64) 
                 }
             };
             if !receiver_ok {
-                drop(objects);
                 let _roots = frame_roots(&loader, frame);
                 return throw_java(
                     b"java/lang/IncompatibleClassChangeError",
@@ -787,12 +1061,12 @@ fn instanceFieldAccess(obj: u64, sitePtr: u64, stored: Option<u64>, frame: u64) 
         return 0;
     }
 
-    // Read path (`getfield`): take shared read lock instead of exclusive write lock!
+    // Read path (`getfield`): lock-free ChunkedArena lookup!
     let value = {
-        let objects = loader.borrow_objects();
-        let Some(object) = objects.get(handle) else {
+        let Some(obj_ptr) = (unsafe { loader.obj_ptr_unchecked(handle) }) else {
             return deopt();
         };
+        let object = unsafe { &*obj_ptr };
         let klass_ptr = Arc::as_ptr(&object.klass) as usize;
         if klass_ptr != cached_klass {
             let okey = (owner.as_ptr() as usize, owner.len());
@@ -806,7 +1080,6 @@ fn instanceFieldAccess(obj: u64, sitePtr: u64, stored: Option<u64>, frame: u64) 
                 }
             };
             if !receiver_ok {
-                drop(objects);
                 let _roots = frame_roots(&loader, frame);
                 return throw_java(
                     b"java/lang/IncompatibleClassChangeError",
@@ -847,6 +1120,49 @@ unsafe fn static_field_access(
     frame: u64,
     loader: &Arc<ClassLoader<'static>>,
 ) -> u64 {
+    // Fast path: lock-free inline cache on the StubSite itself. Only
+    // populated AFTER `initialize_or_fail` has succeeded for `target`, so
+    // a cache hit never runs `<clinit>` or triggers GC (unless a String
+    // needs materialization on read).
+    if site_ptr != 0 && crate::share::c1::c1_LIR::is_stub_site(site_ptr) {
+        let site = unsafe { &*(site_ptr as *const StubSite) };
+        let cached_idx = site
+            .cached_field_index
+            .load(std::sync::atomic::Ordering::Acquire);
+        if cached_idx >= 0 {
+            let cached_klass = site
+                .cached_klass_ptr
+                .load(std::sync::atomic::Ordering::Relaxed);
+            if cached_klass != 0 {
+                let target = unsafe { &*(cached_klass as *const crate::share::oops::instanceKlass::InstanceKlass<'static>) };
+                if let Some(field_cell) = target.static_fields.get(cached_idx as usize) {
+                    let (_, _, descriptor) = unsafe { site.as_slices() };
+                    return match value {
+                        Some(raw) => {
+                            field_cell.set(raw_to_field_value(raw, descriptor));
+                            0
+                        }
+                        None => {
+                            let field_value = field_cell.get();
+                            if matches!(field_value, Value::String(_) | Value::HostString(_)) {
+                                let _roots = frame_roots(loader, frame);
+                                match heap_value_to_raw(loader, &field_value) {
+                                    Some(raw) => raw,
+                                    None => deopt(),
+                                }
+                            } else {
+                                match heap_value_to_raw(loader, &field_value) {
+                                    Some(raw) => raw,
+                                    None => deopt(),
+                                }
+                            }
+                        }
+                    };
+                }
+            }
+        }
+    }
+
     let _roots = frame_roots(loader, frame);
     let Some((owner, name, descriptor)) = site_slices(site_ptr) else {
         return deopt();
@@ -886,6 +1202,17 @@ unsafe fn static_field_access(
     if failed != 0 {
         return 0;
     }
+    // Target is now resolved AND initialized; populate the StubSite inline
+    // cache (target stays alive in `loader.classes` for the JVM lifetime).
+    if index <= i32::MAX as usize {
+        let site = unsafe { &*(site_ptr as *const StubSite) };
+        site.cached_klass_ptr.store(
+            std::sync::Arc::as_ptr(&target) as usize,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        site.cached_field_index
+            .store(index as i32, std::sync::atomic::Ordering::Release);
+    }
     match value {
         Some(raw) => {
             field_cell.set(raw_to_field_value(raw, descriptor));
@@ -902,11 +1229,13 @@ unsafe fn static_field_access(
 }
 
 unsafe extern "C" fn h_get_static(site_ptr: u64, _b: u64, _c: u64, _d: u64, frame: u64) -> u64 {
+    prof_tick(&PROF_GET_STATIC);
     let Some(loader) = loader_or_deopt() else { return 0 };
     unsafe { static_field_access(site_ptr, None, frame, &loader) }
 }
 
 unsafe extern "C" fn h_put_static(site_ptr: u64, value: u64, _c: u64, _d: u64, frame: u64) -> u64 {
+    prof_tick(&PROF_PUT_STATIC);
     let Some(loader) = loader_or_deopt() else { return 0 };
     unsafe { static_field_access(site_ptr, Some(value), frame, &loader) }
 }
@@ -918,8 +1247,108 @@ unsafe extern "C" fn h_put_static(site_ptr: u64, value: u64, _c: u64, _d: u64, f
 /// `new`: arg0 is the `StubSite` carrying the internal class name.
 /// Mirrors the interpreter: abstract/interface check, `<clinit>`,
 /// `java.lang.ref.Finalizer` registration for finalizable classes.
-unsafe extern "C" fn h_new_instance(site_ptr: u64, _b: u64, _c: u64, _d: u64, frame: u64) -> u64 {
+unsafe extern "C" fn h_ldc(site_ptr: u64, _b: u64, _c: u64, _d: u64, frame: u64) -> u64 {
+    if site_ptr != 0 && crate::share::c1::c1_LIR::is_stub_site(site_ptr) {
+        let site = unsafe { &*(site_ptr as *const StubSite) };
+        let cached = site
+            .cached_klass_ptr
+            .load(std::sync::atomic::Ordering::Acquire);
+        if cached != 0 {
+            return cached as u64;
+        }
+    }
     let Some(loader) = loader_or_deopt() else { return 0 };
+    let _roots = frame_roots(&loader, frame);
+    let Some((class_or_text, _name, desc)) = site_slices(site_ptr) else {
+        return deopt();
+    };
+    let value = match desc {
+        b"Ljava/lang/String;" => {
+            let text = String::from_utf8_lossy(class_or_text);
+            let stored = loader.storage.alloc_str(&text);
+            match crate::share::prims::stringNatives::materialize(
+                &loader,
+                Value::HostString(stored),
+                &mut io::sink(),
+                runtime::current_depth() + 1,
+            ) {
+                Ok(Some(v)) => v,
+                Ok(None) => return deopt(),
+                Err(error) => {
+                    if let Some(handle) = bytecodeInterpreter::throwable_of(&error) {
+                        runtime::set_pending_throw(handle);
+                        return 0;
+                    }
+                    return deopt();
+                }
+            }
+        }
+        b"Ljava/lang/Class;" => {
+            let name = String::from_utf8_lossy(class_or_text);
+            let stored = loader.storage.alloc_str(&name);
+            match crate::share::prims::classNatives::materialize_class(
+                &loader,
+                Value::ClassMirror(stored.as_bytes()),
+            ) {
+                Ok(Some(v)) => v,
+                Ok(None) => return deopt(),
+                Err(error) => {
+                    if let Some(handle) = bytecodeInterpreter::throwable_of(&error) {
+                        runtime::set_pending_throw(handle);
+                        return 0;
+                    }
+                    return deopt();
+                }
+            }
+        }
+        _ => return deopt(),
+    };
+    let Some(raw) = encode_ref(&value) else {
+        return deopt();
+    };
+    loader.gc_extra_roots.borrow_mut().push(value);
+    if site_ptr != 0 {
+        let site = unsafe { &*(site_ptr as *const StubSite) };
+        site.cached_klass_ptr
+            .store(raw as usize, std::sync::atomic::Ordering::Release);
+    }
+    raw
+}
+
+unsafe extern "C" fn h_new_instance(site_ptr: u64, _b: u64, _c: u64, _d: u64, frame: u64) -> u64 {
+    prof_tick(&PROF_NEW);
+    let Some(loader) = loader_or_deopt() else { return 0 };
+    if site_ptr != 0 && crate::share::c1::c1_LIR::is_stub_site(site_ptr) {
+        let site = unsafe { &*(site_ptr as *const StubSite) };
+        if site
+            .cached_field_index
+            .load(std::sync::atomic::Ordering::Acquire)
+            == 1
+        {
+            let ptr = site
+                .cached_klass_ptr
+                .load(std::sync::atomic::Ordering::Relaxed)
+                as *const crate::share::oops::instanceKlass::InstanceKlass<'static>;
+            if !ptr.is_null() {
+                let _roots = if crate::share::memory::heap::is_gc_pending() {
+                    frame_roots(&loader, frame)
+                } else {
+                    None
+                };
+                unsafe { std::sync::Arc::increment_strong_count(ptr) };
+                let target = unsafe { std::sync::Arc::from_raw(ptr) };
+                let object = match InstanceOop::new(target) {
+                    Ok(object) => object,
+                    Err(_) => return deopt(),
+                };
+                let handle = loader.alloc_object(object);
+                return match encode_ref(&Value::Object(handle)) {
+                    Some(raw) => raw,
+                    None => deopt(),
+                };
+            }
+        }
+    }
     let _roots = frame_roots(&loader, frame);
     let Some((class, _name, _desc)) = site_slices(site_ptr) else {
         return deopt();
@@ -939,6 +1368,15 @@ unsafe extern "C" fn h_new_instance(site_ptr: u64, _b: u64, _c: u64, _d: u64, fr
         return 0;
     }
     let needs_finalizer = target.has_finalizer();
+    if !needs_finalizer && site_ptr != 0 && crate::share::c1::c1_LIR::is_stub_site(site_ptr) {
+        let site = unsafe { &*(site_ptr as *const StubSite) };
+        site.cached_klass_ptr.store(
+            std::sync::Arc::as_ptr(&target) as usize,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        site.cached_field_index
+            .store(1, std::sync::atomic::Ordering::Release);
+    }
     let object = match InstanceOop::new(target.clone()) {
         Ok(object) => object,
         Err(_) => return deopt(),
@@ -978,7 +1416,11 @@ unsafe extern "C" fn h_new_instance(site_ptr: u64, _b: u64, _c: u64, _d: u64, fr
 /// (4=boolean .. 11=long, matching `TypeArrayOop::new`).
 unsafe extern "C" fn h_new_array(len: u64, kind: u64, _c: u64, _d: u64, frame: u64) -> u64 {
     let Some(loader) = loader_or_deopt() else { return 0 };
-    let _roots = frame_roots(&loader, frame);
+    let _roots = if crate::share::memory::heap::is_gc_pending() {
+        frame_roots(&loader, frame)
+    } else {
+        None
+    };
     let length = len as u32 as i32;
     match ArrayKlass::primitive(&loader, kind as u8, length) {
         Ok(value) => match encode_ref(&value) {
@@ -993,7 +1435,11 @@ unsafe extern "C" fn h_new_array(len: u64, kind: u64, _c: u64, _d: u64, frame: u
 /// name, arg1 the length.
 unsafe extern "C" fn h_anew_array(site_ptr: u64, len: u64, _c: u64, _d: u64, frame: u64) -> u64 {
     let Some(loader) = loader_or_deopt() else { return 0 };
-    let _roots = frame_roots(&loader, frame);
+    let _roots = if crate::share::memory::heap::is_gc_pending() {
+        frame_roots(&loader, frame)
+    } else {
+        None
+    };
     let Some((component, _name, _desc)) = site_slices(site_ptr) else {
         return deopt();
     };
@@ -1088,26 +1534,100 @@ unsafe extern "C" fn h_invoke_dynamic(
     cp_index: u64,
     frame: u64,
 ) -> u64 {
+    prof_tick(&PROF_INDY);
     let Some(loader) = loader_or_deopt() else { return 0 };
-    let _roots = frame_roots(&loader, frame);
+    if cp_index > u16::MAX as u64 {
+        return deopt();
+    }
     let Some((owner, name, descriptor)) = site_slices(site_ptr) else {
         return deopt();
     };
-    let Some(sig) = runtime::parse_signature(descriptor, true) else {
-        return deopt();
-    };
     let n = n_args as usize;
-    if n > MAX_CALL_ARGS || sig.params().len() != n || (n > 0 && args_ptr == 0) {
+    if n > MAX_CALL_ARGS || (n > 0 && args_ptr == 0) {
         return deopt();
     }
+    #[derive(Clone)]
+    struct IndyCacheEntry {
+        site: u64,
+        cp_index: u16,
+        param_count: u8,
+        params: [runtime::SlotKind; MAX_CALL_ARGS],
+        caller: Arc<crate::share::oops::instanceKlass::InstanceKlass<'static>>,
+        bs_info: crate::share::interpreter::bootstrapInfo::BootstrapInfo,
+    }
+    thread_local! {
+        static INDY_CACHE: std::cell::RefCell<Vec<Option<IndyCacheEntry>>> =
+            std::cell::RefCell::new(vec![None; 256]);
+    }
+    let indy_slot = (((site_ptr >> 4) as usize) ^ (cp_index as usize)) & 255;
+    let cached = INDY_CACHE.with(|cache| {
+        let arr = cache.borrow();
+        arr[indy_slot].as_ref().and_then(|e| {
+            if e.site == site_ptr && e.cp_index == cp_index as u16 {
+                Some(e.clone())
+            } else {
+                None
+            }
+        })
+    });
+    let entry = if let Some(entry) = cached {
+        if entry.param_count as usize != n {
+            return deopt();
+        }
+        entry
+    } else {
+        let Some(sig) = runtime::parse_signature(descriptor, true) else {
+            return deopt();
+        };
+        let p = sig.params();
+        if p.len() != n || p.len() > MAX_CALL_ARGS {
+            return deopt();
+        }
+        let mut params = [runtime::SlotKind::Void; MAX_CALL_ARGS];
+        params[..p.len()].copy_from_slice(p);
+        let caller = match loader.load(owner) {
+            Ok(klass) => klass,
+            Err(_) => return deopt(),
+        };
+        let bs_info = (|| {
+            let Constant::InvokeDynamic(bsm_attr_idx, _) =
+                caller.constant(cp_index as u16).ok()?
+            else {
+                return None;
+            };
+            LinkResolver::resolve_invokedynamic(
+                &loader,
+                &caller,
+                *bsm_attr_idx,
+                name,
+                descriptor,
+            )
+            .ok()
+        })();
+        let Some(bs_info) = bs_info else {
+            return deopt();
+        };
+        let entry = IndyCacheEntry {
+            site: site_ptr,
+            cp_index: cp_index as u16,
+            param_count: p.len() as u8,
+            params,
+            caller,
+            bs_info,
+        };
+        INDY_CACHE.with(|cache| {
+            cache.borrow_mut()[indy_slot] = Some(entry.clone());
+        });
+        entry
+    };
+
     let raw_args = if n == 0 {
         &[][..]
     } else {
         unsafe { std::slice::from_raw_parts(args_ptr as *const u64, n) }
     };
-    let mut values: Vec<Value<'static>> = Vec::with_capacity(n);
-    let mut arg_roots = Vec::new();
-    for (index, kind) in sig.params().iter().enumerate() {
+    let mut values_buf = [Value::Null; MAX_CALL_ARGS];
+    for (index, &kind) in entry.params[..n].iter().enumerate() {
         let raw = raw_args[index];
         let value = match kind {
             runtime::SlotKind::Int32 => Value::Int(raw as u32 as i32),
@@ -1117,45 +1637,18 @@ unsafe extern "C" fn h_invoke_dynamic(
             runtime::SlotKind::Ref => decode_ref(raw),
             runtime::SlotKind::Void => return deopt(),
         };
-        if matches!(kind, runtime::SlotKind::Ref) {
-            arg_roots.push(value);
-        }
-        values.push(value);
+        values_buf[index] = value;
     }
-    let _arg_roots = FrameRoots::register(&loader, arg_roots);
-    if cp_index > u16::MAX as u64 {
-        return deopt();
-    }
-    let caller = match loader.load(owner) {
-        Ok(klass) => klass,
-        Err(_) => return deopt(),
-    };
-    let bs_info = (|| {
-        let Constant::InvokeDynamic(bsm_attr_idx, _) =
-            caller.constant(cp_index as u16).ok()?
-        else {
-            return None;
-        };
-        LinkResolver::resolve_invokedynamic(
-            &loader,
-            &caller,
-            *bsm_attr_idx,
-            name,
-            descriptor,
-        )
-        .ok()
-    })();
-    let Some(bs_info) = bs_info else {
-        return deopt();
-    };
+    let _deferred_roots =
+        DeferredFrameGuard::enter(frame, runtime::current_frame_qwords(), args_ptr, n);
     let depth = runtime::current_depth();
     match crate::share::interpreter::invokeDynamic::dispatch(
         &loader,
-        &caller,
-        &bs_info,
+        &entry.caller,
+        &entry.bs_info,
         name,
         descriptor,
-        &values,
+        &values_buf[..n],
         &mut io::sink(),
         depth,
     ) {
@@ -1223,16 +1716,14 @@ unsafe extern "C" fn h_array_length(array: u64, _b: u64, _c: u64, _d: u64, frame
     }
     match decode_ref(array) {
         Value::PrimitiveArray(handle) => {
-            let arrays = loader.arrays.borrow();
-            match arrays.get(handle) {
-                Some(a) => a.len() as u64,
+            match unsafe { loader.arr_ptr_unchecked(handle) } {
+                Some(p) => unsafe { (*p).len() as u64 },
                 None => deopt(),
             }
         }
         Value::ObjectArray(handle) => {
-            let arrays = loader.obj_arrays.borrow();
-            match arrays.get(handle) {
-                Some(a) => a.len() as u64,
+            match unsafe { loader.obj_arr_ptr_unchecked(handle) } {
+                Some(p) => unsafe { (*p).len() as u64 },
                 None => deopt(),
             }
         }
@@ -1262,6 +1753,7 @@ fn trace_array_bounds() -> bool {
 /// object-array path (`aaload`); every other code is a
 /// `TypeArrayOop::load` element kind.
 unsafe extern "C" fn h_array_load(array: u64, index: u64, kind: u64, _d: u64, frame: u64) -> u64 {
+    prof_tick(&PROF_ARR_LOAD);
     let Some(loader) = loader_or_deopt() else { return 0 };
     if array == 0 {
         let _roots = frame_roots(&loader, frame);
@@ -1284,20 +1776,18 @@ unsafe extern "C" fn h_array_load(array: u64, index: u64, kind: u64, _d: u64, fr
             Oob,
             Deopt,
         }
-        let loaded = {
-            let arrays = loader.obj_arrays.borrow();
-            match arrays.get(handle) {
-                Some(a) => {
-                    if idx >= a.len() && trace_array_bounds() {
-                        eprintln!("[objload-oob] idx={idx} len={} frame={frame:#x}", a.len());
-                    }
-                    match a.get(idx) {
-                        Ok(value) => Load::Value(value),
-                        Err(_) => Load::Oob,
-                    }
+        let loaded = match unsafe { loader.obj_arr_ptr_unchecked(handle) } {
+            Some(p) => {
+                let a = unsafe { &*p };
+                if idx >= a.len() && trace_array_bounds() {
+                    eprintln!("[objload-oob] idx={idx} len={} frame={frame:#x}", a.len());
                 }
-                None => Load::Deopt,
+                match a.get(idx) {
+                    Ok(value) => Load::Value(value),
+                    Err(_) => Load::Oob,
+                }
             }
+            None => Load::Deopt,
         };
         return match loaded {
             Load::Value(value) => {
@@ -1330,10 +1820,10 @@ unsafe extern "C" fn h_array_load(array: u64, index: u64, kind: u64, _d: u64, fr
         Deopt,
     }
     let loaded = {
-        let arrays = loader.arrays.borrow();
-        let Some(a) = arrays.get(handle) else {
+        let Some(p) = (unsafe { loader.arr_ptr_unchecked(handle) }) else {
             return deopt();
         };
+        let a = unsafe { &*p };
         if idx >= a.len() && trace_array_bounds() {
             eprintln!("[arrayload-oob] idx={idx} len={} kind={kind} frame={frame:#x}", a.len());
         }
@@ -1368,6 +1858,7 @@ unsafe extern "C" fn h_array_store(
     kind: u64,
     frame: u64,
 ) -> u64 {
+    prof_tick(&PROF_ARR_STORE);
     let Some(loader) = loader_or_deopt() else { return 0 };
     if array == 0 {
         let _roots = frame_roots(&loader, frame);
@@ -1391,20 +1882,18 @@ unsafe extern "C" fn h_array_store(
             Oob,
             Deopt,
         }
-        let probe = {
-            let arrays = loader.obj_arrays.borrow();
-            match arrays.get(handle) {
-                Some(a) => {
-                    if idx >= a.len() && trace_array_bounds() {
-                        eprintln!("[objstore-oob] idx={idx} len={} frame={frame:#x}", a.len());
-                    }
-                    match a.get(idx) {
-                        Ok(_) => Probe::Component(a.component),
-                        Err(_) => Probe::Oob,
-                    }
+        let probe = match unsafe { loader.obj_arr_ptr_unchecked(handle) } {
+            Some(p) => {
+                let a = unsafe { &*p };
+                if idx >= a.len() && trace_array_bounds() {
+                    eprintln!("[objstore-oob] idx={idx} len={} frame={frame:#x}", a.len());
                 }
-                None => Probe::Deopt,
+                match a.get(idx) {
+                    Ok(_) => Probe::Component(a.component),
+                    Err(_) => Probe::Oob,
+                }
             }
+            None => Probe::Deopt,
         };
         let component = match probe {
             Probe::Component(component) => component,
@@ -1422,12 +1911,9 @@ unsafe extern "C" fn h_array_store(
             }
             Err(_) => return deopt(),
         }
-        let stored_ok = {
-            let mut arrays = loader.obj_arrays.borrow_mut();
-            match arrays.get_mut(handle) {
-                Some(a) => a.set(idx, stored).is_ok(),
-                None => false,
-            }
+        let stored_ok = match unsafe { loader.obj_arr_mut_ptr_unchecked(handle) } {
+            Some(p) => unsafe { &mut *p }.set(idx, stored).is_ok(),
+            None => false,
         };
         if !stored_ok {
             return deopt();
@@ -1452,16 +1938,13 @@ unsafe extern "C" fn h_array_store(
         Oob,
         Deopt,
     }
-    let stored = {
-        let mut arrays = loader.arrays.borrow_mut();
-        match arrays.get_mut(handle) {
-            Some(a) => match a.store(kind as u8, idx, element) {
-                Ok(()) => Store::Ok,
-                Err(error) if error.to_string().contains("bounds") => Store::Oob,
-                Err(_) => Store::Deopt,
-            },
-            None => Store::Deopt,
-        }
+    let stored = match unsafe { loader.arr_mut_ptr_unchecked(handle) } {
+        Some(p) => match unsafe { &mut *p }.store(kind as u8, idx, element) {
+            Ok(()) => Store::Ok,
+            Err(error) if error.to_string().contains("bounds") => Store::Oob,
+            Err(_) => Store::Deopt,
+        },
+        None => Store::Deopt,
     };
     match stored {
         Store::Ok => 0,
@@ -1569,6 +2052,7 @@ unsafe extern "C" fn h_call_method(
     opcode: u64,
     frame: u64,
 ) -> u64 {
+    prof_tick(&PROF_CALL_METHOD);
     let Some(loader) = loader_or_deopt() else { return 0 };
     // Every JIT-originated Java call funnels here; compiled callees can
     // recurse nmethod->stub->nmethod without ever reaching the
@@ -1577,7 +2061,6 @@ unsafe extern "C" fn h_call_method(
     if threading::stack_near_overflow() {
         return throw_java(b"java/lang/StackOverflowError", None);
     }
-    let _roots = frame_roots(&loader, frame);
     let Some((owner, name, descriptor)) = site_slices(site_ptr) else {
         return deopt();
     };
@@ -1607,10 +2090,55 @@ unsafe extern "C" fn h_call_method(
     if n > MAX_CALL_ARGS {
         return deopt();
     }
-    let Some(sig) = runtime::parse_signature(descriptor, is_static) else {
+    // Thread-local direct-mapped signature cache keyed by `(site_ptr, is_static)`
+    // avoids re-parsing the JVM descriptor and allocating a Vec on every call.
+    #[derive(Clone, Copy)]
+    struct CachedSig {
+        site: u64,
+        is_static: bool,
+        ret: runtime::SlotKind,
+        param_count: u8,
+        params: [runtime::SlotKind; MAX_CALL_ARGS],
+    }
+    thread_local! {
+        static SIG_CACHE: std::cell::RefCell<[CachedSig; 256]> = const {
+            std::cell::RefCell::new([CachedSig {
+                site: 0,
+                is_static: false,
+                ret: runtime::SlotKind::Void,
+                param_count: 0,
+                params: [runtime::SlotKind::Void; MAX_CALL_ARGS],
+            }; 256])
+        };
+    }
+    let sig_slot = ((site_ptr >> 4) as usize) & 255;
+    let cached_sig = SIG_CACHE.with(|cache| {
+        let mut arr = cache.borrow_mut();
+        let entry = &mut arr[sig_slot];
+        if entry.site == site_ptr && entry.is_static == is_static {
+            return Some(*entry);
+        }
+        let parsed = runtime::parse_signature(descriptor, is_static)?;
+        let p = parsed.params();
+        if p.len() > MAX_CALL_ARGS {
+            return None;
+        }
+        let mut params = [runtime::SlotKind::Void; MAX_CALL_ARGS];
+        params[..p.len()].copy_from_slice(p);
+        let next = CachedSig {
+            site: site_ptr,
+            is_static,
+            ret: parsed.ret,
+            param_count: p.len() as u8,
+            params,
+        };
+        *entry = next;
+        Some(next)
+    });
+    let Some(sig) = cached_sig else {
         return deopt();
     };
-    let expected = sig.params().len() + usize::from(sig.is_instance);
+    let expected = (sig.param_count as usize) + usize::from(!sig.is_static);
     if expected != n || (n > 0 && args_ptr == 0) {
         if std::env::var_os("JVM25_JIT_DEBUG").is_some() {
             eprintln!("[callmethod] arity mismatch n={n} expected={expected} args_ptr={args_ptr:#x}");
@@ -1622,20 +2150,127 @@ unsafe extern "C" fn h_call_method(
     } else {
         unsafe { std::slice::from_raw_parts(args_ptr as *const u64, n) }
     };
-    // Flatten raw words into interpreter Values; reference arguments
-    // are also pinned as GC roots for the duration of the call.
-    let mut values: Vec<Value<'static>> = Vec::with_capacity(n);
-    let mut arg_roots = Vec::new();
+    // Defer JIT frame + call-arg root scanning to actual GC collections:
+    // pushes 4 machine words into a thread-local vector (0 stack scans and
+    // 0 global mutex locks on normal calls).
+    let _deferred_roots = DeferredFrameGuard::enter(frame, runtime::current_frame_qwords(), args_ptr, n);
+    let callerDepth = runtime::current_depth();
+
+    // Thread-local monomorphic callsite cache for all opcodes (0xb6..=0xb9)
+    // when the resolved target is an initialized, non-intrinsic, non-native,
+    // non-synchronized compiled method without catch handlers.
+    #[derive(Clone, Copy)]
+    struct CallFastEntry {
+        site: u64,
+        klass_ptr: usize,
+        epoch: u64,
+        compiled_addr: usize,
+        frame_qwords: usize,
+    }
+    thread_local! {
+        static CALL_FAST_CACHE: std::cell::RefCell<[CallFastEntry; 256]> = const {
+            std::cell::RefCell::new([CallFastEntry {
+                site: 0,
+                klass_ptr: 0,
+                epoch: 0,
+                compiled_addr: 0,
+                frame_qwords: 0,
+            }; 256])
+        };
+    }
+    let fast_klass_ptr: Option<usize> = match op {
+        0xb7 | 0xb8 => Some(0),
+        0xb6 | 0xb9 => match raw_args.first().copied().map(decode_ref) {
+            Some(Value::Object(h)) => unsafe { loader.obj_ptr_unchecked(h) }
+                .map(|p| std::sync::Arc::as_ptr(&unsafe { &*p }.klass) as usize),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some(kptr) = fast_klass_ptr {
+        let epoch = crate::share::oops::methodCounters::compiled_epoch();
+        let slot = (((site_ptr >> 4) as usize) ^ (kptr >> 4)) & 255;
+        let hit = CALL_FAST_CACHE.with(|c| {
+            let e = c.borrow()[slot];
+            if e.site == site_ptr && e.klass_ptr == kptr && e.epoch == epoch && e.compiled_addr != 0 {
+                Some((e.compiled_addr, e.frame_qwords))
+            } else {
+                None
+            }
+        });
+        if let Some((compiled_addr, callee_fq)) = hit {
+            prof_tick(&PROF_CALL_FAST_HIT);
+            if !is_static && raw_args.first().copied().unwrap_or(0) == 0 {
+                return throw_java(b"java/lang/NullPointerException", None);
+            }
+            let mut regs = [0u64; 4];
+            let mut xmm = [0u64; 4];
+            let mut stack_buf = [0u64; MAX_CALL_ARGS];
+            let mut arg_index = 0usize;
+            let mut raw_i = 0usize;
+            if !sig.is_static {
+                regs[0] = raw_args[0];
+                arg_index = 1;
+                raw_i = 1;
+            }
+            let mut pack_ok = true;
+            for &kind in &sig.params[..sig.param_count as usize] {
+                let bits = raw_args[raw_i];
+                raw_i += 1;
+                if arg_index < 4 {
+                    if matches!(kind, runtime::SlotKind::Float32 | runtime::SlotKind::Float64) {
+                        xmm[arg_index] = bits;
+                    } else {
+                        regs[arg_index] = bits;
+                    }
+                } else {
+                    let s = arg_index - 4;
+                    if s >= stack_buf.len() {
+                        pack_ok = false;
+                        break;
+                    }
+                    stack_buf[s] = bits;
+                }
+                arg_index += 1;
+            }
+            if pack_ok {
+                let nstack = arg_index.saturating_sub(4);
+                let ret_is_xmm = matches!(
+                    sig.ret,
+                    runtime::SlotKind::Float32 | runtime::SlotKind::Float64
+                );
+                if let Ok(res) = unsafe {
+                    runtime::invoke_jit_raw(
+                        compiled_addr,
+                        regs,
+                        xmm,
+                        stack_buf.as_ptr(),
+                        nstack,
+                        callee_fq,
+                        callerDepth + 1,
+                        ret_is_xmm,
+                    )
+                } {
+                    return match sig.ret {
+                        runtime::SlotKind::Void => 0,
+                        runtime::SlotKind::Float32 => res & 0xFFFF_FFFF,
+                        _ => res,
+                    };
+                }
+            }
+            CALL_FAST_CACHE.with(|c| c.borrow_mut()[slot].compiled_addr = 0);
+        }
+    }
+
+    // Stack-allocated argument array — zero heap allocation per call.
+    let mut values_buf = [Value::Null; MAX_CALL_ARGS];
     let mut index = 0usize;
-    if sig.is_instance {
-        let receiver = decode_ref(raw_args[0]);
-        arg_roots.push(receiver);
-        values.push(receiver);
+    if !sig.is_static {
+        values_buf[0] = decode_ref(raw_args[0]);
         index = 1;
     }
-    for kind in sig.params() {
+    for &kind in &sig.params[..sig.param_count as usize] {
         let raw = raw_args[index];
-        index += 1;
         let value = match kind {
             runtime::SlotKind::Int32 => Value::Int(raw as u32 as i32),
             runtime::SlotKind::Int64 => Value::Long(raw as i64),
@@ -1644,33 +2279,31 @@ unsafe extern "C" fn h_call_method(
             runtime::SlotKind::Ref => decode_ref(raw),
             runtime::SlotKind::Void => return deopt(),
         };
-        if matches!(kind, runtime::SlotKind::Ref) {
-            arg_roots.push(value);
-        }
-        values.push(value);
+        values_buf[index] = value;
+        index += 1;
     }
-    let _arg_roots = FrameRoots::register(&loader, arg_roots);
-    let callerDepth = runtime::current_depth();
+    let values = &values_buf[..n];
+
     let dispatched = (|| {
         use crate::share::prims::{classNatives, jdkIntrinsics, nativeLookup, stringNatives};
 
         if is_static {
-            if let Some(value) = jdkIntrinsics::invoke(&loader, owner, name, descriptor, &values)? {
+            if let Some(value) = jdkIntrinsics::invoke(&loader, owner, name, descriptor, values)? {
                 return Ok(Some(Some(value)));
             }
-            nativeLookup::invokeStatic(&loader, owner, name, descriptor, &values, &mut io::sink(), callerDepth)
+            nativeLookup::invokeStatic(&loader, owner, name, descriptor, values, &mut io::sink(), callerDepth)
         } else {
             if op == 0xb6 && owner == b"java/lang/Class"
-                && let Some(value) = classNatives::invoke(&loader, name, descriptor, &values)?
+                && let Some(value) = classNatives::invoke(&loader, name, descriptor, values)?
             {
                 return Ok(Some(Some(value)));
             }
             if matches!(op, 0xb6 | 0xb9)
-                && let Some(value) = stringNatives::invokeVirtual(&loader, owner, name, descriptor, &values)?
+                && let Some(value) = stringNatives::invokeVirtual(&loader, owner, name, descriptor, values)?
             {
                 return Ok(Some(value));
             }
-            nativeLookup::invokeInstance(&loader, owner, name, descriptor, &values, &mut io::sink(), callerDepth)
+            nativeLookup::invokeInstance(&loader, owner, name, descriptor, values, &mut io::sink(), callerDepth)
         }
     })();
     match dispatched {
@@ -1750,11 +2383,42 @@ unsafe extern "C" fn h_call_method(
             deopt()
         };
     }
+    if let Some(kptr) = fast_klass_ptr
+        && flags & (0x0100 | 0x0400 | 0x0020) == 0
+        && code.exception_table.is_empty()
+        && !target.class.name.starts_with(b"sun/security/provider/")
+        && !matches!(
+            target.class.name,
+            b"java/util/BitSet"
+                | b"java/lang/CharacterDataLatin1"
+                | b"java/util/jar/JarFile"
+                | b"java/util/zip/ZipCoder$UTF8ZipCoder"
+        )
+    {
+        let code_key = code.bytes.as_ptr() as usize;
+        let compiled_addr = crate::share::oops::methodCounters::compiled_addr(code_key);
+        if compiled_addr != 0
+            && crate::share::code::codeCache::CodeCache::global().isLiveEntry(compiled_addr)
+        {
+            let epoch = crate::share::oops::methodCounters::compiled_epoch();
+            let fq = frame_qwords_for(compiled_addr);
+            let slot = (((site_ptr >> 4) as usize) ^ (kptr >> 4)) & 255;
+            CALL_FAST_CACHE.with(|c| {
+                c.borrow_mut()[slot] = CallFastEntry {
+                    site: site_ptr,
+                    klass_ptr: kptr,
+                    epoch,
+                    compiled_addr,
+                    frame_qwords: fq,
+                };
+            });
+        }
+    }
     match bytecodeInterpreter::execute_labeled(
         &loader,
         &target,
         code,
-        &values,
+        values,
         &mut io::sink(),
         depth,
         flags,
@@ -1878,6 +2542,7 @@ fn stub_entries() -> &'static [StubEntry] {
             StubEntry { stub: RuntimeStub::ExcCheck, handler: h_exc_check },
             StubEntry { stub: RuntimeStub::RethrowExc, handler: h_rethrow_exc },
             StubEntry { stub: RuntimeStub::InvokeDynamic, handler: h_invoke_dynamic },
+            StubEntry { stub: RuntimeStub::Ldc, handler: h_ldc },
         ]
     })
 }
@@ -1929,12 +2594,19 @@ fn emit_caller_pc_capture(b: &mut Vec<u8>) {
     b.extend_from_slice(&[0x4D, 0x89, 0x13]); // mov [r11],r10
 }
 
+fn field_debug_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("JVM25_FIELD_DEBUG").is_some())
+}
+
 fn trampoline_bytes(handler_addr: usize) -> Vec<u8> {
     let check_addr = stub_flow_check as *const () as usize;
     let unwind_addr = jit_unwind as *const () as usize;
     let mut b = Vec::with_capacity(140);
     b.extend_from_slice(&[0x48, 0x83, 0xEC, 0x28]); // sub rsp,0x28
-    emit_caller_pc_capture(&mut b);
+    if field_debug_enabled() {
+        emit_caller_pc_capture(&mut b);
+    }
     // Win64 stack argument 5 ([rsp+0x20] after the sub, i.e. the qword
     // above the 32-byte shadow space): the JIT frame base in rbp.
     b.extend_from_slice(&[0x48, 0x89, 0x6C, 0x24, 0x20]); // mov [rsp+0x20],rbp
@@ -1973,7 +2645,9 @@ fn trampoline_bytes(handler_addr: usize) -> Vec<u8> {
 fn trampoline_bytes_no_unwind(handler_addr: usize) -> Vec<u8> {
     let mut b = Vec::with_capacity(84);
     b.extend_from_slice(&[0x48, 0x83, 0xEC, 0x28]); // sub rsp,0x28
-    emit_caller_pc_capture(&mut b);
+    if field_debug_enabled() {
+        emit_caller_pc_capture(&mut b);
+    }
     b.extend_from_slice(&[0x48, 0x89, 0x6C, 0x24, 0x20]); // mov [rsp+0x20],rbp
     b.extend_from_slice(&[0x48, 0xB8]); // mov rax, imm64
     b.extend_from_slice(&(handler_addr as u64).to_le_bytes());

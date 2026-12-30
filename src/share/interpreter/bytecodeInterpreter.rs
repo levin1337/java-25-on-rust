@@ -72,6 +72,32 @@ pub(crate) fn current_frame() -> String {
     CURRENT_FRAME.with(|f| f.borrow().clone())
 }
 
+static INTERP_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LAST_INTERP_OWNER_PTR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static LAST_INTERP_OWNER_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static LAST_INTERP_NAME_PTR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static LAST_INTERP_NAME_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn interp_prof_snapshot() -> (u64, String) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let calls = INTERP_CALLS.load(Relaxed);
+    let op = LAST_INTERP_OWNER_PTR.load(Relaxed);
+    let ol = LAST_INTERP_OWNER_LEN.load(Relaxed);
+    let np = LAST_INTERP_NAME_PTR.load(Relaxed);
+    let nl = LAST_INTERP_NAME_LEN.load(Relaxed);
+    let owner = if op != 0 && ol < 512 {
+        unsafe { String::from_utf8_lossy(std::slice::from_raw_parts(op as *const u8, ol)).into_owned() }
+    } else {
+        String::new()
+    };
+    let name = if np != 0 && nl < 512 {
+        unsafe { String::from_utf8_lossy(std::slice::from_raw_parts(np as *const u8, nl)).into_owned() }
+    } else {
+        String::new()
+    };
+    (calls, format!("{owner}.{name}"))
+}
+
 struct FrameGuard {
     prev: String,
     active: bool,
@@ -217,22 +243,23 @@ fn sampleThreadFrames(bytecodeCount: u64) {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C, u8)]
 pub enum Value<'a> {
-    Int(i32),
-    Long(i64),
-    Float(f32),
-    Double(f64),
-    String(&'a [u8]),
-    ClassMirror(&'a [u8]),
-    HostString(&'a str),
-    Arguments(&'a [String]),
-    PrimitiveArray(usize),
-    Object(usize),
-    ObjectArray(usize),
-    ReturnAddress(usize),
-    Null,
-    Output,
-    Empty,
+    Int(i32) = 0,
+    Long(i64) = 1,
+    Float(f32) = 2,
+    Double(f64) = 3,
+    Object(usize) = 4,
+    ObjectArray(usize) = 5,
+    PrimitiveArray(usize) = 6,
+    Null = 7,
+    String(&'a [u8]) = 8,
+    ClassMirror(&'a [u8]) = 9,
+    HostString(&'a str) = 10,
+    Arguments(&'a [String]) = 11,
+    ReturnAddress(usize) = 12,
+    Output = 13,
+    Empty = 14,
 }
 
 impl Value<'_> {
@@ -1087,6 +1114,16 @@ pub fn execute_labeled<'a>(
     // descriptor are already available through `code`, and `stackWalkInfo`
     // relies on `owner` being a real class name.
     let owner = klass.class.name;
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        INTERP_CALLS.fetch_add(1, Relaxed);
+        LAST_INTERP_OWNER_PTR.store(owner.as_ptr() as usize, Relaxed);
+        LAST_INTERP_OWNER_LEN.store(owner.len(), Relaxed);
+        if let Some((n, _)) = method {
+            LAST_INTERP_NAME_PTR.store(n.as_ptr() as usize, Relaxed);
+            LAST_INTERP_NAME_LEN.store(n.len(), Relaxed);
+        }
+    }
     let _frame_guard = FrameGuard::enter(owner, method);
     let _ = method;
     // JDK intrinsics must be honored on every entry path, not only when
@@ -1162,11 +1199,27 @@ pub fn execute_labeled<'a>(
     if compiled_addr != 0 {
         // The published dispatch entry can outlive its nmethod
         // (deoptimization, sweeping): validate before calling into it.
-        let live = crate::share::code::codeCache::CodeCache::global()
-            .isLiveEntry(compiled_addr);
-        if !live {
-            crate::share::oops::methodCounters::clear_compiled(code_key);
-            compiled_addr = 0;
+        // Cache liveness per `(compiled_addr, compiled_epoch)` so hot
+        // calls don't lock the global CodeCache on every invocation.
+        thread_local! {
+            static LIVE_CACHE: std::cell::RefCell<[(usize, u64); 512]> =
+                const { std::cell::RefCell::new([(0, 0); 512]) };
+        }
+        let epoch = crate::share::oops::methodCounters::compiled_epoch();
+        let slot = (compiled_addr >> 4) & 511;
+        let cached_live = LIVE_CACHE.with(|c| {
+            let entry = c.borrow()[slot];
+            entry.0 == compiled_addr && entry.1 == epoch
+        });
+        if !cached_live {
+            let live = crate::share::code::codeCache::CodeCache::global()
+                .isLiveEntry(compiled_addr);
+            if live {
+                LIVE_CACHE.with(|c| c.borrow_mut()[slot] = (compiled_addr, epoch));
+            } else {
+                crate::share::oops::methodCounters::clear_compiled(code_key);
+                compiled_addr = 0;
+            }
         }
     }
     if compiled_addr != 0 && interpreterFlags().traceJitDispatch {
@@ -1180,7 +1233,8 @@ pub fn execute_labeled<'a>(
     if compiled_addr != 0
         && access_flags & (0x0100 | 0x0400 | 0x0020) == 0
     {
-        match crate::share::jitruntime::try_invoke(
+        match crate::share::jitruntime::try_invoke_with_loader(
+            Some(loader),
             compiled_addr,
             code.descriptor,
             access_flags & 0x0008 != 0,
@@ -2708,6 +2762,19 @@ fn step<'a>(
                         .get_mut(handle)
                         .ok_or_else(|| Error::other("Invalid object reference"))?;
                     if index >= object.fields.len() {
+                        eprintln!(
+                            "[bad-field-slot-put] {}.{}{} idx={} len={} handle={} obj_klass={} in {}.{} pc={}",
+                            String::from_utf8_lossy(owner),
+                            String::from_utf8_lossy(name),
+                            String::from_utf8_lossy(descriptor),
+                            index,
+                            object.fields.len(),
+                            handle,
+                            String::from_utf8_lossy(object.klass.class.name),
+                            String::from_utf8_lossy(frame.owner),
+                            String::from_utf8_lossy(frame.code.name),
+                            pc
+                        );
                         return Err(Error::other("Invalid instance field slot"));
                     }
                     if !val.matchesLocal(signature::fieldKind(descriptor)?) {
@@ -2728,6 +2795,19 @@ fn step<'a>(
                     .get(handle)
                     .ok_or_else(|| Error::other("Invalid object reference"))?;
                 if index >= object.fields.len() {
+                    eprintln!(
+                        "[bad-field-slot-get] {}.{}{} idx={} len={} handle={} obj_klass={} in {}.{} pc={}",
+                        String::from_utf8_lossy(owner),
+                        String::from_utf8_lossy(name),
+                        String::from_utf8_lossy(descriptor),
+                        index,
+                        object.fields.len(),
+                        handle,
+                        String::from_utf8_lossy(object.klass.class.name),
+                        String::from_utf8_lossy(frame.owner),
+                        String::from_utf8_lossy(frame.code.name),
+                        pc
+                    );
                     return Err(Error::other("Invalid instance field slot"));
                 }
                 if interpreterFlags().debugField

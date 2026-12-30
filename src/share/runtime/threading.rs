@@ -216,6 +216,11 @@ pub fn jvm_loader() -> Option<Arc<ClassLoader<'static>>> {
     JVM_LOADER.get().cloned()
 }
 
+#[inline]
+pub fn jvm_loader_ref() -> Option<&'static Arc<ClassLoader<'static>>> {
+    JVM_LOADER.get()
+}
+
 /// Marks the calling OS thread as a Java thread executing `run()`.
 fn mark_java_thread(handle: Option<usize>, tid: u64, thread_object: Option<usize>) {
     OS_THREAD.with(|c| c.set(true));
@@ -622,9 +627,9 @@ fn park_os(tid: u64, deadline: Option<Instant>) -> io::Result<()> {
         // then every 30s — the permit re-check above already makes
         // lost wakeups self-healing, so a persistent park means the
         // unparker is itself wedged.
-        if std::env::var_os("JVM25_BLOCKTRACE").is_some()
-            && (!stuck_reported && parked_at.elapsed() > Duration::from_secs(10)
-                || parked_at.elapsed() > Duration::from_secs(40))
+        if (std::env::var_os("JVM25_BLOCKTRACE").is_some() || std::env::var_os("JVM25_PROF").is_some())
+            && !stuck_reported
+            && parked_at.elapsed() > Duration::from_secs(5)
         {
             let mut frames: Vec<String> = Vec::new();
             crate::share::interpreter::bytecodeInterpreter::for_each_active_frame(&mut |f| {

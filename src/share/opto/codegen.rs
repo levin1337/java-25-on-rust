@@ -64,6 +64,32 @@ pub struct ParamSlot {
     pub kind: ParamKind,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct FastFieldLayout {
+    pub obj_ptrs_addr: u64,
+    pub obj_len_addr: u64,
+    pub oop_size: usize,
+    pub fields_ptr_offset: usize,
+    pub value_size: usize,
+    pub cached_idx_offset: i32,
+    pub cached_klass_offset: i32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FastArrayLayout {
+    pub arr_ptrs_addr: u64,
+    pub arr_len_addr: u64,
+    pub type_arr_size: usize,
+    pub type_arr_ptr_offset: usize,
+    pub type_arr_len_offset: usize,
+    pub obj_arr_ptrs_addr: u64,
+    pub obj_arr_len_addr: u64,
+    pub obj_arr_size: usize,
+    pub obj_arr_ptr_offset: usize,
+    pub obj_arr_len_offset: usize,
+    pub value_size: usize,
+}
+
 #[derive(Clone, Debug)]
 pub struct BackendOptions {
     pub stubs: BTreeMap<RuntimeStub, u64>,
@@ -79,6 +105,9 @@ pub struct BackendOptions {
     pub osr: bool,
     pub emit_safepoints: bool,
     pub obj_layout: ObjLayoutMode,
+    pub fast_field_layout: Option<FastFieldLayout>,
+    pub fast_array_layout: Option<FastArrayLayout>,
+    pub gc_pending_addr: u64,
 }
 
 impl Default for BackendOptions {
@@ -90,6 +119,9 @@ impl Default for BackendOptions {
             osr: false,
             emit_safepoints: true,
             obj_layout: ObjLayoutMode::Compressed,
+            fast_field_layout: None,
+            fast_array_layout: None,
+            gc_pending_addr: 0,
         }
     }
 }
@@ -728,6 +760,7 @@ impl<'a> X86Emitter<'a> {
             | Opcode::StoreS => self.emit_store(node),
             Opcode::ArrayLength => self.emit_array_length(node),
             Opcode::New(cp) => self.emit_new_instance(node, cp as u32),
+            Opcode::Ldc(cp) => self.emit_ldc(node, cp as u32),
             Opcode::NewArray(kind) => self.emit_new_array(node, kind as u32),
             Opcode::NewArrayRef(cp) => self.emit_anew_array(node, cp as u32),
             Opcode::MultianewArray => {
@@ -768,19 +801,161 @@ impl<'a> X86Emitter<'a> {
             .unwrap_or(false)
     }
 
+    fn emit_jcc_rel32_placeholder(&mut self, op2: u8) -> Result<usize, BackendError> {
+        self.buf.write(&[0x0F, op2, 0, 0, 0, 0])?;
+        Ok(self.buf.position() - 4)
+    }
+
+    fn emit_jmp_rel32_placeholder(&mut self) -> Result<usize, BackendError> {
+        self.buf.write(&[0xE9, 0, 0, 0, 0])?;
+        Ok(self.buf.position() - 4)
+    }
+
+    fn patch_rel32(&mut self, disp_pos: usize, target: usize) -> Result<(), BackendError> {
+        let rel = (target as isize - (disp_pos as isize + 4)) as i32;
+        self.buf.patch_i32(disp_pos, rel).map_err(BackendError::from)
+    }
+
+    /// Emits inline ChunkedArena + StubSite monomorphic lookup:
+    /// expects `rcx = obj_raw`, `rdx = site_ptr`; preserves `rcx, rdx` (and `r8`
+    /// for stores); returns `r11 = &fields[cached_field_index]`. Jumps to
+    /// any returned patch offset on miss/null/uninit.
+    fn emit_inline_field_slot_lookup(
+        &mut self,
+        layout: FastFieldLayout,
+    ) -> Result<Vec<usize>, BackendError> {
+        let mut slow_patches = Vec::with_capacity(8);
+        // test rcx, rcx; jz slow
+        self.buf.write(&[0x48, 0x85, 0xC9])?;
+        slow_patches.push(self.emit_jcc_rel32_placeholder(0x84)?);
+        // mov r10, rcx; shr r10, 48; jnz slow (REF_TAG_OBJECT == 0)
+        self.buf.write(&[0x49, 0x89, 0xCA, 0x49, 0xC1, 0xEA, 0x30])?;
+        slow_patches.push(self.emit_jcc_rel32_placeholder(0x85)?);
+        // mov r10, REF_HANDLE_MASK; and r10, rcx; dec r10
+        self.buf.write(&[0x49, 0xBA])?;
+        self.buf.write_u64(0x0000_FFFF_FFFF_FFFF)?;
+        self.buf.write(&[0x49, 0x21, 0xCA, 0x49, 0xFF, 0xCA])?;
+        // mov r11, obj_len_addr; cmp r10, [r11]; jae slow
+        self.buf.write(&[0x49, 0xBB])?;
+        self.buf.write_u64(layout.obj_len_addr)?;
+        self.buf.write(&[0x4D, 0x3B, 0x13])?;
+        slow_patches.push(self.emit_jcc_rel32_placeholder(0x83)?);
+        // mov r11, r10; shr r11, 12
+        self.buf.write(&[0x4D, 0x89, 0xD3, 0x49, 0xC1, 0xEB, 0x0C])?;
+        // mov rax, obj_ptrs_addr; mov r11, [rax + r11*8]; test r11, r11; jz slow
+        self.buf.write(&[0x48, 0xB8])?;
+        self.buf.write_u64(layout.obj_ptrs_addr)?;
+        self.buf.write(&[0x4E, 0x8B, 0x1C, 0xD8, 0x4D, 0x85, 0xDB])?;
+        slow_patches.push(self.emit_jcc_rel32_placeholder(0x84)?);
+        // and r10d, 4095; imul r10, r10, oop_size; add r11, r10
+        self.buf.write(&[0x41, 0x81, 0xE2])?;
+        self.buf.write_i32(4095)?;
+        self.buf.write(&[0x4D, 0x69, 0xD2])?;
+        self.buf.write_i32(layout.oop_size as i32)?;
+        self.buf.write(&[0x4D, 0x01, 0xD3])?;
+        // mov rax, [r11]; cmp rax, [rdx + cached_klass_offset]; jne slow
+        self.buf.write(&[0x49, 0x8B, 0x03, 0x48, 0x3B, 0x82])?;
+        self.buf.write_i32(layout.cached_klass_offset)?;
+        slow_patches.push(self.emit_jcc_rel32_placeholder(0x85)?);
+        // movsxd r10, dword ptr [rdx + cached_idx_offset]; test r10d, r10d; js slow
+        self.buf.write(&[0x4C, 0x63, 0x92])?;
+        self.buf.write_i32(layout.cached_idx_offset)?;
+        self.buf.write(&[0x45, 0x85, 0xD2])?;
+        slow_patches.push(self.emit_jcc_rel32_placeholder(0x88)?);
+        // mov r11, [r11 + fields_ptr_offset]; test r11, r11; jz slow
+        self.buf.write(&[0x4D, 0x8B, 0x9B])?;
+        self.buf.write_i32(layout.fields_ptr_offset as i32)?;
+        self.buf.write(&[0x4D, 0x85, 0xDB])?;
+        slow_patches.push(self.emit_jcc_rel32_placeholder(0x84)?);
+        // imul r10, r10, value_size; add r11, r10
+        self.buf.write(&[0x4D, 0x69, 0xD2])?;
+        self.buf.write_i32(layout.value_size as i32)?;
+        self.buf.write(&[0x4D, 0x01, 0xD3])?;
+        Ok(slow_patches)
+    }
+
     fn emit_field_load(&mut self, node: NodeId, inputs: &[NodeId]) -> Result<(), BackendError> {
         let site = *inputs
             .last()
             .ok_or_else(|| BackendError::InvalidGraph("field load missing site".into()))?;
+        let op = self.gvn.node(node).op.clone();
         if inputs.len() == 3 {
             self.emit_gp_to(site, Register::RCX)?;
             self.emit_stub_call(node, RuntimeStub::GetStatic)?;
+        } else if let Some(layout) = self.options.fast_field_layout {
+            self.emit_gp_to(inputs[2], Register::RCX)?;
+            self.emit_gp_to(site, Register::RDX)?;
+            let mut slow_patches = self.emit_inline_field_slot_lookup(layout)?;
+            // movzx eax, byte ptr [r11]
+            self.buf.write(&[0x41, 0x0F, 0xB6, 0x03])?;
+            match op {
+                Opcode::LoadI | Opcode::LoadB | Opcode::LoadC | Opcode::LoadS => {
+                    self.buf.write(&[0x83, 0xF8, 0x00])?; // cmp eax, 0
+                    slow_patches.push(self.emit_jcc_rel32_placeholder(0x85)?);
+                    self.buf.write(&[0x41, 0x8B, 0x43, 0x08])?; // mov eax, [r11+8]
+                }
+                Opcode::LoadL => {
+                    self.buf.write(&[0x83, 0xF8, 0x01])?; // cmp eax, 1
+                    slow_patches.push(self.emit_jcc_rel32_placeholder(0x85)?);
+                    self.buf.write(&[0x49, 0x8B, 0x43, 0x08])?; // mov rax, [r11+8]
+                }
+                Opcode::LoadF => {
+                    self.buf.write(&[0x83, 0xF8, 0x02])?; // cmp eax, 2
+                    slow_patches.push(self.emit_jcc_rel32_placeholder(0x85)?);
+                    self.buf.write(&[0x66, 0x41, 0x0F, 0x6E, 0x43, 0x08])?; // movd xmm0, [r11+8]
+                }
+                Opcode::LoadD => {
+                    self.buf.write(&[0x83, 0xF8, 0x03])?; // cmp eax, 3
+                    slow_patches.push(self.emit_jcc_rel32_placeholder(0x85)?);
+                    self.buf.write(&[0x66, 0x49, 0x0F, 0x6E, 0x43, 0x08])?; // movq xmm0, [r11+8]
+                }
+                Opcode::LoadP => {
+                    // cmp eax, 7 (Null); jne not_null; xor eax,eax; jmp done
+                    self.buf.write(&[0x83, 0xF8, 0x07])?;
+                    let j_not_null = self.emit_jcc_rel32_placeholder(0x85)?;
+                    self.buf.write(&[0x31, 0xC0])?;
+                    let j_done_null = self.emit_jmp_rel32_placeholder()?;
+                    let not_null_pos = self.buf.position();
+                    self.patch_rel32(j_not_null, not_null_pos)?;
+                    // cmp eax, 4; jb slow; cmp eax, 6; ja slow
+                    self.buf.write(&[0x83, 0xF8, 0x04])?;
+                    slow_patches.push(self.emit_jcc_rel32_placeholder(0x82)?);
+                    self.buf.write(&[0x83, 0xF8, 0x06])?;
+                    slow_patches.push(self.emit_jcc_rel32_placeholder(0x87)?);
+                    // sub eax, 4; shl rax, 48; mov r10, [r11+8]; inc r10; or rax, r10
+                    self.buf.write(&[0x83, 0xE8, 0x04, 0x48, 0xC1, 0xE0, 0x30])?;
+                    self.buf.write(&[0x4D, 0x8B, 0x53, 0x08, 0x49, 0xFF, 0xC2, 0x4C, 0x09, 0xD0])?;
+                    let done_null_target = self.buf.position();
+                    // Will jump over slow path below; patch j_done_null to done_pos after slow
+                    slow_patches.push(usize::MAX - j_done_null);
+                    let _ = done_null_target;
+                }
+                _ => {
+                    slow_patches.push(self.emit_jmp_rel32_placeholder()?);
+                }
+            }
+            let j_done = self.emit_jmp_rel32_placeholder()?;
+            let slow_pos = self.buf.position();
+            let mut extra_done = Vec::new();
+            for p in slow_patches {
+                if p > usize::MAX / 2 {
+                    extra_done.push(usize::MAX - p);
+                } else {
+                    self.patch_rel32(p, slow_pos)?;
+                }
+            }
+            self.emit_stub_call(node, RuntimeStub::GetField)?;
+            let done_pos = self.buf.position();
+            self.patch_rel32(j_done, done_pos)?;
+            for p in extra_done {
+                self.patch_rel32(p, done_pos)?;
+            }
         } else {
             self.emit_gp_to(inputs[2], Register::RCX)?;
             self.emit_gp_to(site, Register::RDX)?;
             self.emit_stub_call(node, RuntimeStub::GetField)?;
         }
-        match self.gvn.node(node).op {
+        match op {
             Opcode::LoadF | Opcode::LoadD => self.store_xmm_loc(node, XMMRegister::XMM0),
             Opcode::LoadL | Opcode::LoadP => self.store_gp_loc(node, Register::RAX, true),
             _ => self.store_gp_loc(node, Register::RAX, false),
@@ -818,20 +993,80 @@ impl<'a> X86Emitter<'a> {
         if is_static {
             self.emit_gp_to(site, Register::RCX)?;
             self.load_gp_from_temp(tv, Register::RDX, true)?;
-        } else {
-            self.emit_gp_to(obj, Register::RCX)?;
-            self.emit_gp_to(site, Register::RDX)?;
-            self.load_gp_from_temp(tv, Register::R8, true)?;
+            self.free_temp();
+            return self.emit_stub_call(node, RuntimeStub::PutStatic);
         }
+        self.emit_gp_to(obj, Register::RCX)?;
+        self.emit_gp_to(site, Register::RDX)?;
+        self.load_gp_from_temp(tv, Register::R8, true)?;
         self.free_temp();
-        self.emit_stub_call(
-            node,
-            if is_static {
-                RuntimeStub::PutStatic
-            } else {
-                RuntimeStub::PutField
-            },
-        )
+        let Some(layout) = self.options.fast_field_layout else {
+            return self.emit_stub_call(node, RuntimeStub::PutField);
+        };
+        let mut slow_patches = self.emit_inline_field_slot_lookup(layout)?;
+        let mut done_patches = Vec::new();
+        match self.gvn.node(node).op {
+            Opcode::StoreB => {
+                // mov byte ptr [r11], 0; movsx eax, r8b; mov [r11+8], eax
+                self.buf.write(&[0x41, 0xC6, 0x03, 0x00, 0x41, 0x0F, 0xBE, 0xC0, 0x41, 0x89, 0x43, 0x08])?;
+            }
+            Opcode::StoreS => {
+                // mov byte ptr [r11], 0; movsx eax, r8w; mov [r11+8], eax
+                self.buf.write(&[0x41, 0xC6, 0x03, 0x00, 0x41, 0x0F, 0xBF, 0xC0, 0x41, 0x89, 0x43, 0x08])?;
+            }
+            Opcode::StoreC => {
+                // mov byte ptr [r11], 0; movzx eax, r8w; mov [r11+8], eax
+                self.buf.write(&[0x41, 0xC6, 0x03, 0x00, 0x41, 0x0F, 0xB7, 0xC0, 0x41, 0x89, 0x43, 0x08])?;
+            }
+            Opcode::StoreI => {
+                // mov byte ptr [r11], 0; mov [r11+8], r8d
+                self.buf.write(&[0x41, 0xC6, 0x03, 0x00, 0x45, 0x89, 0x43, 0x08])?;
+            }
+            Opcode::StoreL => {
+                // mov byte ptr [r11], 1; mov [r11+8], r8
+                self.buf.write(&[0x41, 0xC6, 0x03, 0x01, 0x4D, 0x89, 0x43, 0x08])?;
+            }
+            Opcode::StoreF => {
+                // mov byte ptr [r11], 2; mov [r11+8], r8d
+                self.buf.write(&[0x41, 0xC6, 0x03, 0x02, 0x45, 0x89, 0x43, 0x08])?;
+            }
+            Opcode::StoreD => {
+                // mov byte ptr [r11], 3; mov [r11+8], r8
+                self.buf.write(&[0x41, 0xC6, 0x03, 0x03, 0x4D, 0x89, 0x43, 0x08])?;
+            }
+            Opcode::StoreP => {
+                // test r8, r8; jnz ref_nz; mov byte ptr [r11], 7; jmp done
+                self.buf.write(&[0x4D, 0x85, 0xC0])?;
+                let j_nz = self.emit_jcc_rel32_placeholder(0x85)?;
+                self.buf.write(&[0x41, 0xC6, 0x03, 0x07])?;
+                done_patches.push(self.emit_jmp_rel32_placeholder()?);
+                let ref_nz_pos = self.buf.position();
+                self.patch_rel32(j_nz, ref_nz_pos)?;
+                // mov rax, r8; shr rax, 48; cmp eax, 2; ja slow
+                self.buf.write(&[0x4C, 0x89, 0xC0, 0x48, 0xC1, 0xE8, 0x30, 0x83, 0xF8, 0x02])?;
+                slow_patches.push(self.emit_jcc_rel32_placeholder(0x87)?);
+                // add eax, 4; mov byte ptr [r11], al
+                self.buf.write(&[0x83, 0xC0, 0x04, 0x41, 0x88, 0x03])?;
+                // mov r10, REF_HANDLE_MASK; and r10, r8; dec r10; mov [r11+8], r10
+                self.buf.write(&[0x49, 0xBA])?;
+                self.buf.write_u64(0x0000_FFFF_FFFF_FFFF)?;
+                self.buf.write(&[0x4D, 0x21, 0xC2, 0x49, 0xFF, 0xCA, 0x4D, 0x89, 0x53, 0x08])?;
+            }
+            _ => {
+                slow_patches.push(self.emit_jmp_rel32_placeholder()?);
+            }
+        }
+        done_patches.push(self.emit_jmp_rel32_placeholder()?);
+        let slow_pos = self.buf.position();
+        for p in slow_patches {
+            self.patch_rel32(p, slow_pos)?;
+        }
+        self.emit_stub_call(node, RuntimeStub::PutField)?;
+        let done_pos = self.buf.position();
+        for p in done_patches {
+            self.patch_rel32(p, done_pos)?;
+        }
+        Ok(())
     }
 
     fn emit_new_instance(&mut self, node: NodeId, _cp: u32) -> Result<(), BackendError> {
@@ -839,6 +1074,14 @@ impl<'a> X86Emitter<'a> {
         let site = inputs.get(2).copied().unwrap_or(NONE);
         self.emit_gp_to(site, Register::RCX)?;
         self.emit_stub_call(node, RuntimeStub::NewInstance)?;
+        self.store_gp_loc(node, Register::RAX, true)
+    }
+
+    fn emit_ldc(&mut self, node: NodeId, _cp: u32) -> Result<(), BackendError> {
+        let inputs = self.gvn.node(node).inputs.clone();
+        let site = inputs.get(2).copied().unwrap_or(NONE);
+        self.emit_gp_to(site, Register::RCX)?;
+        self.emit_stub_call(node, RuntimeStub::Ldc)?;
         self.store_gp_loc(node, Register::RAX, true)
     }
 
@@ -1094,6 +1337,54 @@ impl<'a> X86Emitter<'a> {
         Ok(t)
     }
 
+    /// Emits ChunkedArena lookup for `rcx = tagged_ref` with expected `tag` (0, 1, or 2).
+    /// Preserves `rcx, rdx, r8, r9`; returns `r11 = arena_slot_ptr`.
+    fn emit_chunked_arena_lookup(
+        &mut self,
+        ptrs_addr: u64,
+        len_addr: u64,
+        elem_size: usize,
+        expected_tag: u8,
+        slow_patches: &mut Vec<usize>,
+    ) -> Result<(), BackendError> {
+        // test rcx, rcx; jz slow
+        self.buf.write(&[0x48, 0x85, 0xC9])?;
+        slow_patches.push(self.emit_jcc_rel32_placeholder(0x84)?);
+        // mov r10, rcx; shr r10, 48
+        self.buf.write(&[0x49, 0x89, 0xCA, 0x49, 0xC1, 0xEA, 0x30])?;
+        if expected_tag == 0 {
+            // jnz slow
+            slow_patches.push(self.emit_jcc_rel32_placeholder(0x85)?);
+        } else {
+            // cmp r10d, expected_tag; jne slow
+            self.buf.write(&[0x41, 0x83, 0xFA, expected_tag])?;
+            slow_patches.push(self.emit_jcc_rel32_placeholder(0x85)?);
+        }
+        // mov r10, REF_HANDLE_MASK; and r10, rcx; dec r10
+        self.buf.write(&[0x49, 0xBA])?;
+        self.buf.write_u64(0x0000_FFFF_FFFF_FFFF)?;
+        self.buf.write(&[0x49, 0x21, 0xCA, 0x49, 0xFF, 0xCA])?;
+        // mov r11, len_addr; cmp r10, [r11]; jae slow
+        self.buf.write(&[0x49, 0xBB])?;
+        self.buf.write_u64(len_addr)?;
+        self.buf.write(&[0x4D, 0x3B, 0x13])?;
+        slow_patches.push(self.emit_jcc_rel32_placeholder(0x83)?);
+        // mov r11, r10; shr r11, 12
+        self.buf.write(&[0x4D, 0x89, 0xD3, 0x49, 0xC1, 0xEB, 0x0C])?;
+        // mov rax, ptrs_addr; mov r11, [rax + r11*8]; test r11, r11; jz slow
+        self.buf.write(&[0x48, 0xB8])?;
+        self.buf.write_u64(ptrs_addr)?;
+        self.buf.write(&[0x4E, 0x8B, 0x1C, 0xD8, 0x4D, 0x85, 0xDB])?;
+        slow_patches.push(self.emit_jcc_rel32_placeholder(0x84)?);
+        // and r10d, 4095; imul r10, r10, elem_size; add r11, r10
+        self.buf.write(&[0x41, 0x81, 0xE2])?;
+        self.buf.write_i32(4095)?;
+        self.buf.write(&[0x4D, 0x69, 0xD2])?;
+        self.buf.write_i32(elem_size as i32)?;
+        self.buf.write(&[0x4D, 0x01, 0xD3])?;
+        Ok(())
+    }
+
     fn emit_array_load(&mut self, node: NodeId, inputs: &[NodeId]) -> Result<(), BackendError> {
         let (arr, idx) = (inputs[2], inputs[3]);
         let ek = self.array_elem(inputs)?;
@@ -1102,6 +1393,130 @@ impl<'a> X86Emitter<'a> {
         self.emit_gp_to(arr, Register::RCX)?;
         self.load_gp_from_temp(ti, Register::RDX, false)?;
         self.free_temp();
+        if let Some(al) = self.options.fast_array_layout {
+            let mut slow_patches = Vec::with_capacity(8);
+            let mut extra_done = Vec::new();
+            if ek == ArrayElemKind::Ref {
+                self.emit_chunked_arena_lookup(
+                    al.obj_arr_ptrs_addr,
+                    al.obj_arr_len_addr,
+                    al.obj_arr_size,
+                    1,
+                    &mut slow_patches,
+                )?;
+                // cmp edx, dword ptr [r11 + obj_arr_len_offset]; jae slow
+                self.buf.write(&[0x41, 0x3B, 0x93])?;
+                self.buf.write_i32(al.obj_arr_len_offset as i32)?;
+                slow_patches.push(self.emit_jcc_rel32_placeholder(0x83)?);
+                // mov r10, [r11 + obj_arr_ptr_offset]; test r10, r10; jz slow
+                self.buf.write(&[0x4D, 0x8B, 0x93])?;
+                self.buf.write_i32(al.obj_arr_ptr_offset as i32)?;
+                self.buf.write(&[0x4D, 0x85, 0xD2])?;
+                slow_patches.push(self.emit_jcc_rel32_placeholder(0x84)?);
+                // movsxd r11, edx; imul r11, r11, value_size; add r11, r10
+                self.buf.write(&[0x4C, 0x63, 0xDA, 0x4D, 0x69, 0xDB])?;
+                self.buf.write_i32(al.value_size as i32)?;
+                self.buf.write(&[0x4D, 0x01, 0xD3])?;
+                // movzx eax, byte ptr [r11]; cmp eax, 7; jne not_null; xor eax,eax; jmp done
+                self.buf.write(&[0x41, 0x0F, 0xB6, 0x03, 0x83, 0xF8, 0x07])?;
+                let j_not_null = self.emit_jcc_rel32_placeholder(0x85)?;
+                self.buf.write(&[0x31, 0xC0])?;
+                extra_done.push(self.emit_jmp_rel32_placeholder()?);
+                let not_null_pos = self.buf.position();
+                self.patch_rel32(j_not_null, not_null_pos)?;
+                self.buf.write(&[0x83, 0xF8, 0x04])?;
+                slow_patches.push(self.emit_jcc_rel32_placeholder(0x82)?);
+                self.buf.write(&[0x83, 0xF8, 0x06])?;
+                slow_patches.push(self.emit_jcc_rel32_placeholder(0x87)?);
+                self.buf.write(&[0x83, 0xE8, 0x04, 0x48, 0xC1, 0xE0, 0x30])?;
+                self.buf.write(&[0x4D, 0x8B, 0x53, 0x08, 0x49, 0xFF, 0xC2, 0x4C, 0x09, 0xD0])?;
+            } else {
+                self.emit_chunked_arena_lookup(
+                    al.arr_ptrs_addr,
+                    al.arr_len_addr,
+                    al.type_arr_size,
+                    2,
+                    &mut slow_patches,
+                )?;
+                // cmp edx, dword ptr [r11 + type_arr_len_offset]; jae slow
+                self.buf.write(&[0x41, 0x3B, 0x93])?;
+                self.buf.write_i32(al.type_arr_len_offset as i32)?;
+                slow_patches.push(self.emit_jcc_rel32_placeholder(0x83)?);
+                // mov r10, [r11 + type_arr_ptr_offset]; test r10, r10; jz slow
+                self.buf.write(&[0x4D, 0x8B, 0x93])?;
+                self.buf.write_i32(al.type_arr_ptr_offset as i32)?;
+                self.buf.write(&[0x4D, 0x85, 0xD2])?;
+                slow_patches.push(self.emit_jcc_rel32_placeholder(0x84)?);
+                // movzx eax, byte ptr [r11]; movsxd r11, edx
+                self.buf.write(&[0x41, 0x0F, 0xB6, 0x03, 0x4C, 0x63, 0xDA])?;
+                match ek {
+                    ArrayElemKind::Int => {
+                        self.buf.write(&[0x83, 0xF8, 6])?;
+                        slow_patches.push(self.emit_jcc_rel32_placeholder(0x85)?);
+                        self.buf.write(&[0x43, 0x8B, 0x04, 0x9A])?; // mov eax, [r10 + r11*4]
+                    }
+                    ArrayElemKind::Long => {
+                        self.buf.write(&[0x83, 0xF8, 7])?;
+                        slow_patches.push(self.emit_jcc_rel32_placeholder(0x85)?);
+                        self.buf.write(&[0x4B, 0x8B, 0x04, 0xDA])?; // mov rax, [r10 + r11*8]
+                    }
+                    ArrayElemKind::Float => {
+                        self.buf.write(&[0x83, 0xF8, 2])?;
+                        slow_patches.push(self.emit_jcc_rel32_placeholder(0x85)?);
+                        self.buf.write(&[0x66, 0x43, 0x0F, 0x6E, 0x04, 0x9A])?; // movd xmm0, [r10 + r11*4]
+                    }
+                    ArrayElemKind::Double => {
+                        self.buf.write(&[0x83, 0xF8, 3])?;
+                        slow_patches.push(self.emit_jcc_rel32_placeholder(0x85)?);
+                        self.buf.write(&[0x66, 0x4B, 0x0F, 0x6E, 0x04, 0xDA])?; // movq xmm0, [r10 + r11*8]
+                    }
+                    ArrayElemKind::Char => {
+                        self.buf.write(&[0x83, 0xF8, 1])?;
+                        slow_patches.push(self.emit_jcc_rel32_placeholder(0x85)?);
+                        self.buf.write(&[0x43, 0x0F, 0xB7, 0x04, 0x5A])?; // movzx eax, word ptr [r10 + r11*2]
+                    }
+                    ArrayElemKind::Short => {
+                        self.buf.write(&[0x83, 0xF8, 5])?;
+                        slow_patches.push(self.emit_jcc_rel32_placeholder(0x85)?);
+                        self.buf.write(&[0x43, 0x0F, 0xBF, 0x04, 0x5A])?; // movsx eax, word ptr [r10 + r11*2]
+                    }
+                    ArrayElemKind::Byte => {
+                        // Byte (4) or Boolean (0)
+                        self.buf.write(&[0x83, 0xF8, 4])?;
+                        let j_byte = self.emit_jcc_rel32_placeholder(0x84)?;
+                        self.buf.write(&[0x83, 0xF8, 0])?;
+                        slow_patches.push(self.emit_jcc_rel32_placeholder(0x85)?);
+                        self.buf.write(&[0x43, 0x0F, 0xB6, 0x04, 0x1A])?; // movzx eax, byte ptr [r10 + r11]
+                        extra_done.push(self.emit_jmp_rel32_placeholder()?);
+                        let byte_pos = self.buf.position();
+                        self.patch_rel32(j_byte, byte_pos)?;
+                        self.buf.write(&[0x43, 0x0F, 0xBE, 0x04, 0x1A])?; // movsx eax, byte ptr [r10 + r11]
+                    }
+                    ArrayElemKind::Ref => unreachable!(),
+                }
+            }
+            let j_done = self.emit_jmp_rel32_placeholder()?;
+            let slow_pos = self.buf.position();
+            for p in slow_patches {
+                self.patch_rel32(p, slow_pos)?;
+            }
+            self.asm.mov_imm32(Register::R8, ek.code())?;
+            self.asm.emit_abs_call(addr)?;
+            let done_pos = self.buf.position();
+            self.patch_rel32(j_done, done_pos)?;
+            for p in extra_done {
+                self.patch_rel32(p, done_pos)?;
+            }
+            return match ek {
+                ArrayElemKind::Float | ArrayElemKind::Double => {
+                    self.store_xmm_loc(node, XMMRegister::XMM0)
+                }
+                ArrayElemKind::Long | ArrayElemKind::Ref => {
+                    self.store_gp_loc(node, Register::RAX, true)
+                }
+                _ => self.store_gp_loc(node, Register::RAX, false),
+            };
+        }
         self.asm.mov_imm32(Register::R8, ek.code())?;
         self.asm.emit_abs_call(addr)?;
         match ek {
@@ -1133,6 +1548,85 @@ impl<'a> X86Emitter<'a> {
         self.load_gp_from_temp(tv, Register::R8, true)?;
         self.free_temp();
         self.free_temp();
+        if ek != ArrayElemKind::Ref
+            && let Some(al) = self.options.fast_array_layout
+        {
+            let mut slow_patches = Vec::with_capacity(6);
+            let mut extra_done = Vec::new();
+            self.emit_chunked_arena_lookup(
+                al.arr_ptrs_addr,
+                al.arr_len_addr,
+                al.type_arr_size,
+                2,
+                &mut slow_patches,
+            )?;
+            self.buf.write(&[0x41, 0x3B, 0x93])?;
+            self.buf.write_i32(al.type_arr_len_offset as i32)?;
+            slow_patches.push(self.emit_jcc_rel32_placeholder(0x83)?);
+            self.buf.write(&[0x4D, 0x8B, 0x93])?;
+            self.buf.write_i32(al.type_arr_ptr_offset as i32)?;
+            self.buf.write(&[0x4D, 0x85, 0xD2])?;
+            slow_patches.push(self.emit_jcc_rel32_placeholder(0x84)?);
+            self.buf.write(&[0x41, 0x0F, 0xB6, 0x03, 0x4C, 0x63, 0xDA])?;
+            match ek {
+                ArrayElemKind::Int => {
+                    self.buf.write(&[0x83, 0xF8, 6])?;
+                    slow_patches.push(self.emit_jcc_rel32_placeholder(0x85)?);
+                    self.buf.write(&[0x47, 0x89, 0x04, 0x9A])?; // mov [r10 + r11*4], r8d
+                }
+                ArrayElemKind::Long => {
+                    self.buf.write(&[0x83, 0xF8, 7])?;
+                    slow_patches.push(self.emit_jcc_rel32_placeholder(0x85)?);
+                    self.buf.write(&[0x4F, 0x89, 0x04, 0xDA])?; // mov [r10 + r11*8], r8
+                }
+                ArrayElemKind::Float => {
+                    self.buf.write(&[0x83, 0xF8, 2])?;
+                    slow_patches.push(self.emit_jcc_rel32_placeholder(0x85)?);
+                    self.buf.write(&[0x47, 0x89, 0x04, 0x9A])?; // mov [r10 + r11*4], r8d
+                }
+                ArrayElemKind::Double => {
+                    self.buf.write(&[0x83, 0xF8, 3])?;
+                    slow_patches.push(self.emit_jcc_rel32_placeholder(0x85)?);
+                    self.buf.write(&[0x4F, 0x89, 0x04, 0xDA])?; // mov [r10 + r11*8], r8
+                }
+                ArrayElemKind::Char => {
+                    self.buf.write(&[0x83, 0xF8, 1])?;
+                    slow_patches.push(self.emit_jcc_rel32_placeholder(0x85)?);
+                    self.buf.write(&[0x66, 0x47, 0x89, 0x04, 0x5A])?; // mov [r10 + r11*2], r8w
+                }
+                ArrayElemKind::Short => {
+                    self.buf.write(&[0x83, 0xF8, 5])?;
+                    slow_patches.push(self.emit_jcc_rel32_placeholder(0x85)?);
+                    self.buf.write(&[0x66, 0x47, 0x89, 0x04, 0x5A])?; // mov [r10 + r11*2], r8w
+                }
+                ArrayElemKind::Byte => {
+                    self.buf.write(&[0x83, 0xF8, 4])?;
+                    let j_byte = self.emit_jcc_rel32_placeholder(0x84)?;
+                    self.buf.write(&[0x83, 0xF8, 0])?;
+                    slow_patches.push(self.emit_jcc_rel32_placeholder(0x85)?);
+                    // Boolean: val & 1
+                    self.buf.write(&[0x44, 0x89, 0xC0, 0x83, 0xE0, 0x01, 0x43, 0x88, 0x04, 0x1A])?;
+                    extra_done.push(self.emit_jmp_rel32_placeholder()?);
+                    let byte_pos = self.buf.position();
+                    self.patch_rel32(j_byte, byte_pos)?;
+                    self.buf.write(&[0x47, 0x88, 0x04, 0x1A])?; // mov [r10 + r11], r8b
+                }
+                ArrayElemKind::Ref => unreachable!(),
+            }
+            let j_done = self.emit_jmp_rel32_placeholder()?;
+            let slow_pos = self.buf.position();
+            for p in slow_patches {
+                self.patch_rel32(p, slow_pos)?;
+            }
+            self.asm.mov_imm32(Register::R9, ek.code())?;
+            self.asm.emit_abs_call(addr)?;
+            let done_pos = self.buf.position();
+            self.patch_rel32(j_done, done_pos)?;
+            for p in extra_done {
+                self.patch_rel32(p, done_pos)?;
+            }
+            return Ok(());
+        }
         self.asm.mov_imm32(Register::R9, ek.code())?;
         self.asm.emit_abs_call(addr)?;
         Ok(())
@@ -1171,7 +1665,49 @@ impl<'a> X86Emitter<'a> {
         let arr = inputs.get(2).copied().unwrap_or(NONE);
         let addr = self.stub_addr_for(node, RuntimeStub::ArrayLength)?;
         self.emit_gp_to(arr, Register::RCX)?;
-        self.asm.emit_abs_call(addr)?;
+        if let Some(al) = self.options.fast_array_layout {
+            let mut slow_patches = Vec::with_capacity(8);
+            // test rcx, rcx; jz slow
+            self.buf.write(&[0x48, 0x85, 0xC9])?;
+            slow_patches.push(self.emit_jcc_rel32_placeholder(0x84)?);
+            // mov r10, rcx; shr r10, 48; cmp r10d, 2; je prim
+            self.buf.write(&[0x49, 0x89, 0xCA, 0x49, 0xC1, 0xEA, 0x30, 0x41, 0x83, 0xFA, 0x02])?;
+            let j_prim = self.emit_jcc_rel32_placeholder(0x84)?;
+            // ObjectArray (1)
+            self.emit_chunked_arena_lookup(
+                al.obj_arr_ptrs_addr,
+                al.obj_arr_len_addr,
+                al.obj_arr_size,
+                1,
+                &mut slow_patches,
+            )?;
+            self.buf.write(&[0x41, 0x8B, 0x83])?; // mov eax, [r11 + obj_arr_len_offset]
+            self.buf.write_i32(al.obj_arr_len_offset as i32)?;
+            let j_done_obj = self.emit_jmp_rel32_placeholder()?;
+            // PrimitiveArray (2)
+            let prim_pos = self.buf.position();
+            self.patch_rel32(j_prim, prim_pos)?;
+            self.emit_chunked_arena_lookup(
+                al.arr_ptrs_addr,
+                al.arr_len_addr,
+                al.type_arr_size,
+                2,
+                &mut slow_patches,
+            )?;
+            self.buf.write(&[0x41, 0x8B, 0x83])?; // mov eax, [r11 + type_arr_len_offset]
+            self.buf.write_i32(al.type_arr_len_offset as i32)?;
+            let j_done_prim = self.emit_jmp_rel32_placeholder()?;
+            let slow_pos = self.buf.position();
+            for p in slow_patches {
+                self.patch_rel32(p, slow_pos)?;
+            }
+            self.asm.emit_abs_call(addr)?;
+            let done_pos = self.buf.position();
+            self.patch_rel32(j_done_obj, done_pos)?;
+            self.patch_rel32(j_done_prim, done_pos)?;
+        } else {
+            self.asm.emit_abs_call(addr)?;
+        }
         self.store_gp_loc(node, Register::RAX, false)
     }
 
@@ -1826,6 +2362,14 @@ impl<'a> X86Emitter<'a> {
             .get(&RuntimeStub::SafepointPoll)
             .copied()
             .ok_or(BackendError::MissingRuntimeStub(RuntimeStub::SafepointPoll))?;
+        let mut skip_patch = None;
+        if self.options.gc_pending_addr != 0 {
+            // mov rax, gc_pending_addr; cmp byte ptr [rax], 0; jz skip
+            self.buf.write(&[0x48, 0xB8])?;
+            self.buf.write_u64(self.options.gc_pending_addr)?;
+            self.buf.write(&[0x80, 0x38, 0x00])?;
+            skip_patch = Some(self.emit_jcc_rel32_placeholder(0x84)?);
+        }
         let xmm_locs: Vec<XMMRegister> = self
             .alloc
             .loc
@@ -1847,6 +2391,10 @@ impl<'a> X86Emitter<'a> {
             let slot = self.alloc.xmm_save_slot(*r);
             let disp = self.slot_disp(slot);
             self.asm.sse_load_mem(*r, Register::FP, disp, true)?;
+        }
+        if let Some(p) = skip_patch {
+            let done_pos = self.buf.position();
+            self.patch_rel32(p, done_pos)?;
         }
         Ok(())
     }

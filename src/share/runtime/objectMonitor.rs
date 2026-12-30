@@ -117,17 +117,29 @@ impl ObjectMonitor {
                     // mutex so a lost notify can only cost latency, and
                     // a 30s re-report exposes wedges where the owner
                     // never releases.
-                    let _ = self
-                        .cond
-                        .wait_for(&mut state, std::time::Duration::from_secs(30));
+                    let timeout = if std::env::var_os("JVM25_PROF").is_some() {
+                        std::time::Duration::from_secs(5)
+                    } else {
+                        std::time::Duration::from_secs(30)
+                    };
+                    let _ = self.cond.wait_for(&mut state, timeout);
                     if blocked
-                        && std::env::var_os("JVM25_BLOCKTRACE").is_some()
+                        && (std::env::var_os("JVM25_BLOCKTRACE").is_some()
+                            || std::env::var_os("JVM25_PROF").is_some())
                         && state.owner.is_some()
                     {
+                        let mut frames: Vec<String> = Vec::new();
+                        crate::share::interpreter::bytecodeInterpreter::for_each_active_frame(&mut |f| {
+                            frames.push(f.site().to_string());
+                        });
                         eprintln!(
-                            "[block] monitor-enter-wait tid={thread_id} owner={:?} still-waiting",
-                            state.owner
+                            "[block] monitor-enter-wait tid={thread_id} owner={:?} depth={}",
+                            state.owner,
+                            frames.len()
                         );
+                        for f in frames.iter().rev().take(8) {
+                            eprintln!("[block-f] {f}");
+                        }
                     }
                     state.entry_waiters = state.entry_waiters.saturating_sub(1);
                 }

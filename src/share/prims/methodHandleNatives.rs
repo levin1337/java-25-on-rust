@@ -256,12 +256,16 @@ pub(super) fn method_type_descriptor<'a>(loader: &ClassLoader<'a>, value: Value<
     };
     let mut descriptor = Vec::from(&b"("[..]);
     if let Value::ObjectArray(array_handle) = ptypes {
-        let arrays = loader.obj_arrays.borrow();
-        let array = arrays
-            .get(array_handle)
-            .ok_or_else(|| invalid("Invalid object array"))?;
-        for element in &array.elements {
-            let name = class_name(loader, *element)?;
+        let elements = {
+            let arrays = loader.obj_arrays.borrow();
+            arrays
+                .get(array_handle)
+                .ok_or_else(|| invalid("Invalid object array"))?
+                .elements
+                .clone()
+        };
+        for element in elements {
+            let name = class_name(loader, element)?;
             descriptor.extend_from_slice(&mirror_descriptor(&name));
         }
     }
@@ -1972,11 +1976,13 @@ fn receiver_klass<'a>(
             loader.load(name)
         }
         Value::ObjectArray(handle) => {
-            let arrays = loader.obj_arrays.borrow();
-            let array = arrays
-                .get(handle)
-                .ok_or_else(|| invalid("Invalid array reference"))?;
-            let component = array.component_name();
+            let component = {
+                let arrays = loader.obj_arrays.borrow();
+                let array = arrays
+                    .get(handle)
+                    .ok_or_else(|| invalid("Invalid array reference"))?;
+                array.component_name()
+            };
             let mut name = Vec::with_capacity(component.len() + 1);
             name.push(b'[');
             if component.starts_with(b"[") || component.starts_with(b":") {

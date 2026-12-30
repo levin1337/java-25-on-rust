@@ -96,7 +96,7 @@ pub fn mem_index(op: &Opcode) -> Option<usize> {
     use Opcode::*;
     match op {
         LoadI | LoadL | LoadF | LoadD | LoadP | LoadB | LoadC | LoadS | StoreI | StoreL
-        | StoreF | StoreD | StoreP | StoreB | StoreC | StoreS | New(_) | NewArray(_)
+        | StoreF | StoreD | StoreP | StoreB | StoreC | StoreS | New(_) | Ldc(_) | NewArray(_)
         | NewArrayRef(_) | MultianewArray | Call(_) | CheckCast(_) | InstanceOf(_)
         | MonitorEnter | MonitorExit | Athrow | ArrayLength | DivI | DivL | RemI | RemL => Some(0),
         _ => None,
@@ -110,7 +110,7 @@ pub fn ctrl_index(op: &Opcode) -> Option<usize> {
         If | IfTrue | IfFalse | Return => Some(0),
         Athrow => Some(1),
         LoadI | LoadL | LoadF | LoadD | LoadP | LoadB | LoadC | LoadS | StoreI | StoreL
-        | StoreF | StoreD | StoreP | StoreB | StoreC | StoreS | New(_) | NewArray(_)
+        | StoreF | StoreD | StoreP | StoreB | StoreC | StoreS | New(_) | Ldc(_) | NewArray(_)
         | NewArrayRef(_) | MultianewArray | Call(_) | CheckCast(_) | InstanceOf(_)
         | MonitorEnter | MonitorExit | ArrayLength | DivI | DivL | RemI | RemL => Some(1),
         _ => None,
@@ -131,6 +131,7 @@ pub fn produces_mem(op: &Opcode) -> bool {
             | Opcode::StoreC
             | Opcode::StoreS
             | Opcode::New(_)
+            | Opcode::Ldc(_)
             | Opcode::NewArray(_)
             | Opcode::NewArrayRef(_)
             | Opcode::MultianewArray
@@ -154,6 +155,7 @@ pub fn produces_value(op: &Opcode) -> bool {
             | Opcode::LoadC
             | Opcode::LoadS
             | Opcode::New(_)
+            | Opcode::Ldc(_)
             | Opcode::NewArray(_)
             | Opcode::NewArrayRef(_)
             | Opcode::MultianewArray
@@ -175,6 +177,7 @@ pub fn updates_ctrl(op: &Opcode) -> bool {
     matches!(
         op,
         Opcode::New(_)
+            | Opcode::Ldc(_)
             | Opcode::NewArray(_)
             | Opcode::NewArrayRef(_)
             | Opcode::MultianewArray
@@ -875,6 +878,7 @@ pub fn collect_materialized(
         | Opcode::LoadC
         | Opcode::LoadS
         | Opcode::New(_)
+        | Opcode::Ldc(_)
         | Opcode::NewArray(_)
         | Opcode::NewArrayRef(_)
         | Opcode::MultianewArray

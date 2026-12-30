@@ -3,12 +3,34 @@ use super::instanceKlass::InstanceKlass;
 use crate::share::interpreter::bytecodeInterpreter::Value;
 use std::{io, sync::Arc};
 
+#[repr(C)]
 pub struct InstanceOop<'a> {
     pub klass: Arc<InstanceKlass<'a>>,
     pub fields: Vec<Value<'a>>,
 }
 
 impl<'a> InstanceOop<'a> {
+    /// Returns `(oop_size, fields_vec_ptr_offset, value_size)` for inline
+    /// JIT field access codegen.
+    pub fn fast_field_layout() -> (usize, usize, usize) {
+        let dummy: Vec<Value<'static>> = Vec::with_capacity(4);
+        let ptr_val = dummy.as_ptr() as usize;
+        let base = &dummy as *const Vec<Value<'static>> as *const usize;
+        let mut vec_ptr_off = None;
+        for i in 0..3 {
+            if unsafe { *base.add(i) } == ptr_val {
+                vec_ptr_off = Some(i * std::mem::size_of::<usize>());
+                break;
+            }
+        }
+        let fields_off = std::mem::offset_of!(InstanceOop<'static>, fields)
+            + vec_ptr_off.expect("Vec data pointer not found in Vec repr");
+        (
+            std::mem::size_of::<InstanceOop<'static>>(),
+            fields_off,
+            std::mem::size_of::<Value<'static>>(),
+        )
+    }
     pub fn new(klass: Arc<InstanceKlass<'a>>) -> io::Result<Self> {
         let total = klass.total_instance_fields;
         let mut fields = Vec::with_capacity(total);

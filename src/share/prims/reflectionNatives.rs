@@ -423,13 +423,17 @@ fn class_array_field<'a>(
     let Value::ObjectArray(array) = value else {
         return Ok(Vec::new());
     };
-    let arrays = loader.obj_arrays.borrow();
-    let array = arrays
-        .get(array)
-        .ok_or_else(|| invalid("Invalid Class array"))?;
-    let mut mirrors = Vec::with_capacity(array.elements.len());
-    for element in &array.elements {
-        match crate::share::prims::classNatives::class_value_name(loader, *element)? {
+    let elements = {
+        let arrays = loader.obj_arrays.borrow();
+        arrays
+            .get(array)
+            .ok_or_else(|| invalid("Invalid Class array"))?
+            .elements
+            .clone()
+    };
+    let mut mirrors = Vec::with_capacity(elements.len());
+    for element in elements {
+        match crate::share::prims::classNatives::class_value_name(loader, element)? {
             Some(name) => mirrors.push(name),
             None => return Err(invalid("Invalid Class array element")),
         }
@@ -1420,15 +1424,20 @@ fn parameter_classes<'a>(
     let Some(Value::ObjectArray(handle)) = arguments.get(index).copied() else {
         return Ok(parameters);
     };
-    let arrays = loader.obj_arrays.borrow();
-    let Some(array) = arrays.get(handle) else {
-        return Err(invalid("Invalid parameter type array"));
+    let elements = {
+        let arrays = loader.obj_arrays.borrow();
+        let Some(array) = arrays.get(handle) else {
+            return Err(invalid("Invalid parameter type array"));
+        };
+        array.elements.clone()
     };
-    for element in &array.elements {
-        match element {
-            Value::ClassMirror(name) => parameters.push(mirror_descriptor(name)),
-            Value::Null => return Err(npe(loader)),
-            _ => return Err(iae(loader, "Argument is not a Class")),
+    for element in elements {
+        if matches!(element, Value::Null) {
+            return Err(npe(loader));
+        }
+        match crate::share::prims::classNatives::class_value_name(loader, element)? {
+            Some(name) => parameters.push(mirror_descriptor(name)),
+            None => return Err(iae(loader, "Argument is not a Class")),
         }
     }
     Ok(parameters)
@@ -2998,11 +3007,14 @@ fn array_get<'a>(loader: &ClassLoader<'a>, array: Value<'a>, index: usize) -> io
             }
         }
         Value::ObjectArray(handle) => {
-            let arrays = loader.obj_arrays.borrow();
-            let Some(array) = arrays.get(handle) else {
-                return Err(invalid("Invalid object array reference"));
+            let elem = {
+                let arrays = loader.obj_arrays.borrow();
+                let Some(array) = arrays.get(handle) else {
+                    return Err(invalid("Invalid object array reference"));
+                };
+                array.elements.get(index).copied()
             };
-            array.elements.get(index).copied().ok_or_else(|| array_aioobe(loader))
+            elem.ok_or_else(|| array_aioobe(loader))
         }
         _ => Err(array_iae(loader, "Argument is not an array")),
     }

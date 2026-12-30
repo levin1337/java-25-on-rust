@@ -362,6 +362,7 @@ impl Default for MethodCounters {
 // ---------------------------------------------------------------------------
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 static LIVE_COUNTERS: OnceLock<Mutex<HashMap<usize, MethodCounters>>> = OnceLock::new();
@@ -396,16 +397,46 @@ pub fn compile_threshold() -> u32 {
 /// escalate C1 -> C2 (HotSpot polls continuously; we throttle to one
 /// event per threshold window).
 pub fn invocation_tick(code_key: usize) -> bool {
+    // Batch per-thread ticks in groups of 16 so interpreted method entries
+    // don't contend on the global COUNTERS and HOT mutexes on every call.
+    thread_local! {
+        static INV_LOCAL: std::cell::RefCell<[(usize, u32); 256]> =
+            const { std::cell::RefCell::new([(0, 0); 256]) };
+    }
+    const BATCH: u32 = 16;
+    let slot = (code_key >> 4) & 255;
+    let flush = INV_LOCAL.with(|c| {
+        let mut arr = c.borrow_mut();
+        let entry = &mut arr[slot];
+        if entry.0 == code_key {
+            entry.1 = entry.1.wrapping_add(1);
+            if entry.1 < BATCH {
+                return 0;
+            }
+            let n = entry.1;
+            entry.1 = 0;
+            n
+        } else {
+            entry.0 = code_key;
+            entry.1 = 0;
+            1
+        }
+    });
+    if flush == 0 {
+        return false;
+    }
     let threshold = compile_threshold();
     let mut map = counters().lock().unwrap();
     let counters = map.entry(code_key).or_insert_with(MethodCounters::new);
-    let count = counters.increment_invocation_counter(1);
+    let prev = counters.invocation_count();
+    let count = counters.increment_invocation_counter(flush);
     let mut hot = hot().lock().unwrap();
     if hot.contains(&code_key) {
-        return count % threshold == 0;
+        return (prev / threshold) != (count / threshold);
     }
     if count >= threshold {
         hot.insert(code_key);
+        HOT_EPOCH.fetch_add(1, Ordering::Release);
         return true;
     }
     false
@@ -414,16 +445,46 @@ pub fn invocation_tick(code_key: usize) -> bool {
 /// Records one backward branch (loop backedge). Same contract as
 /// [`invocation_tick`].
 pub fn backedge_tick(code_key: usize) -> bool {
+    // Batch per-thread backedge ticks in groups of 32 so tight interpreted
+    // loops don't acquire two global mutexes on every iteration.
+    thread_local! {
+        static BE_LOCAL: std::cell::RefCell<[(usize, u32); 256]> =
+            const { std::cell::RefCell::new([(0, 0); 256]) };
+    }
+    const BATCH: u32 = 32;
+    let slot = (code_key >> 4) & 255;
+    let flush = BE_LOCAL.with(|c| {
+        let mut arr = c.borrow_mut();
+        let entry = &mut arr[slot];
+        if entry.0 == code_key {
+            entry.1 = entry.1.wrapping_add(1);
+            if entry.1 < BATCH {
+                return 0;
+            }
+            let n = entry.1;
+            entry.1 = 0;
+            n
+        } else {
+            entry.0 = code_key;
+            entry.1 = 0;
+            1
+        }
+    });
+    if flush == 0 {
+        return false;
+    }
     let threshold = compile_threshold().saturating_mul(4);
     let mut map = counters().lock().unwrap();
     let counters = map.entry(code_key).or_insert_with(MethodCounters::new);
-    let count = counters.increment_backedge_counter(1);
+    let prev = counters.backedge_count();
+    let count = counters.increment_backedge_counter(flush);
     let mut hot = hot().lock().unwrap();
     if hot.contains(&code_key) {
-        return count % threshold == 0;
+        return (prev / threshold) != (count / threshold);
     }
     if count >= threshold {
         hot.insert(code_key);
+        HOT_EPOCH.fetch_add(1, Ordering::Release);
         return true;
     }
     false
@@ -434,9 +495,31 @@ pub fn get(code_key: usize) -> Option<MethodCounters> {
     counters().lock().unwrap().get(&code_key).cloned()
 }
 
+static HOT_EPOCH: AtomicU64 = AtomicU64::new(1);
+
 /// Whether the method has already crossed a compile threshold.
+#[inline]
 pub fn is_hot(code_key: usize) -> bool {
-    hot().lock().unwrap().contains(&code_key)
+    thread_local! {
+        static HOT_CACHE: std::cell::RefCell<[(usize, u64, bool); 512]> =
+            const { std::cell::RefCell::new([(0, 0, false); 512]) };
+    }
+    let epoch = HOT_EPOCH.load(Ordering::Acquire);
+    let slot = (code_key >> 4) & 511;
+    let cached = HOT_CACHE.with(|c| {
+        let entry = c.borrow()[slot];
+        if entry.0 == code_key && entry.1 == epoch {
+            Some(entry.2)
+        } else {
+            None
+        }
+    });
+    if let Some(v) = cached {
+        return v;
+    }
+    let v = hot().lock().unwrap().contains(&code_key);
+    HOT_CACHE.with(|c| c.borrow_mut()[slot] = (code_key, epoch, v));
+    v
 }
 
 // ---------------------------------------------------------------------------
@@ -446,6 +529,17 @@ pub fn is_hot(code_key: usize) -> bool {
 // ---------------------------------------------------------------------------
 
 static COMPILED: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+static COMPILED_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+pub fn compiled_epoch() -> u64 {
+    COMPILED_EPOCH.load(Ordering::Acquire)
+}
+
+#[inline]
+pub fn bump_compiled_epoch() {
+    COMPILED_EPOCH.fetch_add(1, Ordering::Release);
+}
 
 fn compiled_map() -> &'static Mutex<HashMap<usize, usize>> {
     COMPILED.get_or_init(|| Mutex::new(HashMap::new()))
@@ -459,6 +553,7 @@ pub fn mark_compiled(code_key: usize, addr: usize) {
             eprintln!("[jit-installed] code_key={code_key:#x} entry={addr:#x}");
         }
         compiled_map().lock().unwrap().insert(code_key, addr);
+        COMPILED_EPOCH.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -467,10 +562,30 @@ pub fn mark_compiled(code_key: usize, addr: usize) {
 /// interpretation with a direct call into the compiled code.
 #[inline]
 pub fn compiled_addr(code_key: usize) -> usize {
-    *compiled_map().lock().unwrap().get(&code_key).unwrap_or(&0)
+    thread_local! {
+        static ADDR_CACHE: std::cell::RefCell<[(usize, u64, usize); 512]> =
+            const { std::cell::RefCell::new([(0, 0, 0); 512]) };
+    }
+    let epoch = COMPILED_EPOCH.load(Ordering::Acquire);
+    let slot = (code_key >> 4) & 511;
+    let cached = ADDR_CACHE.with(|c| {
+        let entry = c.borrow()[slot];
+        if entry.0 == code_key && entry.1 == epoch {
+            Some(entry.2)
+        } else {
+            None
+        }
+    });
+    if let Some(addr) = cached {
+        return addr;
+    }
+    let addr = *compiled_map().lock().unwrap().get(&code_key).unwrap_or(&0);
+    ADDR_CACHE.with(|c| c.borrow_mut()[slot] = (code_key, epoch, addr));
+    addr
 }
 
 /// Drops the compiled-code binding (class unloading / deoptimization).
 pub fn clear_compiled(code_key: usize) {
     compiled_map().lock().unwrap().remove(&code_key);
+    COMPILED_EPOCH.fetch_add(1, Ordering::Release);
 }

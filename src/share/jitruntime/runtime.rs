@@ -101,7 +101,17 @@ pub(crate) fn current_frame_qwords() -> usize {
     FRAME_QWORDS.with(|c| c.get())
 }
 
+static LAST_JIT_ADDR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) fn last_jit_addr() -> usize {
+    LAST_JIT_ADDR.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub(crate) fn set_current_nmethod(addr: usize) {
+    if addr != 0 {
+        LAST_JIT_ADDR.store(addr, std::sync::atomic::Ordering::Relaxed);
+    }
+    super::stubs::set_thread_last_nmethod(addr);
     CURRENT_NMETHOD.with(|c| c.set(addr));
 }
 
@@ -440,6 +450,96 @@ pub fn jit_stats() -> (u64, u64, u64, u64, u64) {
     )
 }
 
+/// Fast-path JIT-to-JIT invocation used by `h_call_method`'s `CALL_FAST_CACHE`:
+/// callers pass pre-packed Win64 ABI registers/stack and pre-resolved
+/// `frame_qwords`, bypassing signature parsing and `Value` marshaling.
+/// Returns `Ok(raw_result)` on normal return or thrown exception (with
+/// `set_pending_throw` already armed), or `Err(())` on deopt/overflow.
+pub unsafe fn invoke_jit_raw(
+    addr: usize,
+    regs: [u64; 4],
+    xmm: [u64; 4],
+    stack: *const u64,
+    nstack: usize,
+    frame_qwords: usize,
+    depth: usize,
+    ret_is_xmm: bool,
+) -> Result<u64, ()> {
+    if addr == 0 || crate::share::runtime::threading::stack_near_overflow() {
+        return Err(());
+    }
+    take_pending();
+    let previous_depth = current_depth();
+    set_depth(depth);
+    let prev_frame_qwords = current_frame_qwords();
+    set_frame_qwords(frame_qwords);
+    let prev_nmethod = current_nmethod();
+    set_current_nmethod(addr);
+    let call_args = CallArgs {
+        regs,
+        xmm,
+        stack,
+        nstack,
+        addr,
+    };
+    IN_JIT.with(|c| c.set(c.get() + 1));
+    let (raw, xmm_raw) = unsafe { invoke_raw(&call_args) };
+    IN_JIT.with(|c| c.set(c.get() - 1));
+    set_current_nmethod(prev_nmethod);
+    set_frame_qwords(prev_frame_qwords);
+    set_depth(previous_depth);
+    use std::sync::atomic::Ordering::Relaxed;
+    match take_pending() {
+        Pending::None => {
+            JIT_OK.fetch_add(1, Relaxed);
+            Ok(if ret_is_xmm { xmm_raw } else { raw })
+        }
+        Pending::Thrown(handle) => {
+            JIT_THROWN.fetch_add(1, Relaxed);
+            set_pending_throw(handle);
+            Ok(0)
+        }
+        Pending::Deoptimize => {
+            JIT_DEOPT.fetch_add(1, Relaxed);
+            Err(())
+        }
+    }
+}
+
+/// Encodes a reference value for JIT code, materializing lightweight
+/// `String` / `HostString` / `ClassMirror` values into heap objects when
+/// a `ClassLoader` is available so `HashMap<String, ...>`, `String.equals`,
+/// etc. execute in JIT code instead of bouncing back to the interpreter.
+fn encode_ref_or_materialize<'a>(
+    loader: Option<&crate::share::classfile::classLoader::ClassLoader<'a>>,
+    value: &Value<'a>,
+    depth: usize,
+) -> Option<u64> {
+    if let Some(bits) = encode_ref(value) {
+        return Some(bits);
+    }
+    let loader = loader?;
+    match value {
+        Value::String(_) | Value::HostString(_) => {
+            let materialized = crate::share::prims::stringNatives::materialize(
+                loader,
+                *value,
+                &mut std::io::sink(),
+                depth + 1,
+            )
+            .ok()??;
+            encode_ref(&materialized)
+        }
+        Value::ClassMirror(_) => {
+            let materialized =
+                crate::share::prims::classNatives::materialize_class(loader, *value)
+                    .ok()??;
+            encode_ref(&materialized)
+        }
+        _ => None,
+    }
+}
+
 pub fn try_invoke<'a>(
     addr: usize,
     descriptor: &[u8],
@@ -447,7 +547,18 @@ pub fn try_invoke<'a>(
     arguments: &[Value<'a>],
     depth: usize,
 ) -> Option<CompiledResult<'a>> {
-    let result = try_invoke_inner(addr, descriptor, is_static, arguments, depth);
+    try_invoke_with_loader(None, addr, descriptor, is_static, arguments, depth)
+}
+
+pub fn try_invoke_with_loader<'a>(
+    loader: Option<&crate::share::classfile::classLoader::ClassLoader<'a>>,
+    addr: usize,
+    descriptor: &[u8],
+    is_static: bool,
+    arguments: &[Value<'a>],
+    depth: usize,
+) -> Option<CompiledResult<'a>> {
+    let result = try_invoke_inner(loader, addr, descriptor, is_static, arguments, depth);
     use std::sync::atomic::Ordering::Relaxed;
     match &result {
         Some(CompiledResult::Value(_)) => {
@@ -467,6 +578,7 @@ pub fn try_invoke<'a>(
 }
 
 fn try_invoke_inner<'a>(
+    loader: Option<&crate::share::classfile::classLoader::ClassLoader<'a>>,
     addr: usize,
     descriptor: &[u8],
     is_static: bool,
@@ -500,10 +612,53 @@ fn try_invoke_inner<'a>(
             return None;
         }};
     }
-    let Some(sig) = parse_signature(descriptor, is_static) else {
+    #[derive(Clone, Copy)]
+    struct CachedInvokeSig {
+        addr: usize,
+        is_static: bool,
+        ret: SlotKind,
+        param_count: u8,
+        params: [SlotKind; MAX_STACK_ARGS + 4],
+    }
+    thread_local! {
+        static INVOKE_SIG_CACHE: std::cell::RefCell<[CachedInvokeSig; 256]> = const {
+            std::cell::RefCell::new([CachedInvokeSig {
+                addr: 0,
+                is_static: false,
+                ret: SlotKind::Void,
+                param_count: 0,
+                params: [SlotKind::Void; MAX_STACK_ARGS + 4],
+            }; 256])
+        };
+    }
+    let sig_slot = (addr >> 4) & 255;
+    let cached_sig = INVOKE_SIG_CACHE.with(|cache| {
+        let mut arr = cache.borrow_mut();
+        let entry = &mut arr[sig_slot];
+        if entry.addr == addr && entry.is_static == is_static {
+            return Some(*entry);
+        }
+        let parsed = parse_signature(descriptor, is_static)?;
+        let p = parsed.params();
+        if p.len() > MAX_STACK_ARGS + 4 {
+            return None;
+        }
+        let mut params = [SlotKind::Void; MAX_STACK_ARGS + 4];
+        params[..p.len()].copy_from_slice(p);
+        let next = CachedInvokeSig {
+            addr,
+            is_static,
+            ret: parsed.ret,
+            param_count: p.len() as u8,
+            params,
+        };
+        *entry = next;
+        Some(next)
+    });
+    let Some(sig) = cached_sig else {
         unsup!("sig");
     };
-    let expected = sig.params().len() + usize::from(sig.is_instance);
+    let expected = (sig.param_count as usize) + usize::from(!sig.is_static);
     if expected != arguments.len() {
         unsup!("arity");
     }
@@ -516,8 +671,12 @@ fn try_invoke_inner<'a>(
     // that compiled code may hold but never dereference (any
     // dereference would have failed the HIR safety scan).
     let mut arg_index = 0usize;
-    if sig.is_instance {
-        let bits = arg_bits(arg_iter.next()?)?;
+    if !sig.is_static {
+        let receiver = arg_iter.next()?;
+        let bits = match encode_ref_or_materialize(loader, receiver, depth) {
+            Some(bits) => bits,
+            None => unsup!("this-ref-enc"),
+        };
         if arg_index < 4 {
             regs[arg_index] = bits;
         } else {
@@ -525,7 +684,7 @@ fn try_invoke_inner<'a>(
         }
         arg_index += 1;
     }
-    for (kind, value) in sig.params().iter().zip(arg_iter) {
+    for (kind, value) in sig.params[..sig.param_count as usize].iter().zip(arg_iter) {
         // Win64 unified slot: floats occupy xmm[i], integers gp[i];
         // slots >= 4 spill to the shared stack argument area.
         let is_float = matches!(kind, SlotKind::Float32 | SlotKind::Float64);
@@ -534,7 +693,7 @@ fn try_invoke_inner<'a>(
             (SlotKind::Int64, Value::Long(v)) => *v as u64,
             (SlotKind::Float32, Value::Float(v)) => v.to_bits() as u64,
             (SlotKind::Float64, Value::Double(v)) => v.to_bits(),
-            (SlotKind::Ref, _) => match encode_ref(value) {
+            (SlotKind::Ref, _) => match encode_ref_or_materialize(loader, value, depth) {
                 Some(bits) => bits,
                 None => unsup!("ref-enc"),
             },

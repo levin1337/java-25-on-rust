@@ -150,6 +150,7 @@ pub enum Opcode {
     StoreS,
 
     New(u32),
+    Ldc(u32),
     NewArray(u32),
     NewArrayRef(u32),
     MultianewArray,
@@ -248,6 +249,7 @@ impl Opcode {
                 | MergeMem
                 | Proj(_)
                 | New(_)
+                | Ldc(_)
                 | NewArray(_)
                 | NewArrayRef(_)
                 | MultianewArray
@@ -575,7 +577,7 @@ fn compute_type(op: &Opcode) -> Type {
         ConL(_) | LoadL | OsrL(_) => Type::Long,
         ConF(_) | LoadF | OsrF(_) => Type::Float,
         ConD(_) | LoadD | OsrD(_) => Type::Double,
-        ConP(_) | LoadP | CheckCast(_) | New(_) | NewArray(_) | NewArrayRef(_) | MultianewArray
+        ConP(_) | LoadP | CheckCast(_) | New(_) | Ldc(_) | NewArray(_) | NewArrayRef(_) | MultianewArray
         | OsrP(_) => {
             Type::Ref
         }

@@ -25,15 +25,15 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-// HotSpot product defaults (globals.hpp).
-pub const TIER3_INVOCATION_THRESHOLD: u32 = 200;
-pub const TIER3_MIN_INVOCATION_THRESHOLD: u32 = 100;
-pub const TIER3_COMPILE_THRESHOLD: u32 = 2000;
-pub const TIER3_BACKEDGE_THRESHOLD: u32 = 60_000;
-pub const TIER4_INVOCATION_THRESHOLD: u32 = 2000;
-pub const TIER4_MIN_INVOCATION_THRESHOLD: u32 = 600;
-pub const TIER4_COMPILE_THRESHOLD: u32 = 15_000;
-pub const TIER4_BACKEDGE_THRESHOLD: u32 = 40_000;
+// Tuned for fast startup (earlier C1/C2 tier-up).
+pub const TIER3_INVOCATION_THRESHOLD: u32 = 20;
+pub const TIER3_MIN_INVOCATION_THRESHOLD: u32 = 10;
+pub const TIER3_COMPILE_THRESHOLD: u32 = 50;
+pub const TIER3_BACKEDGE_THRESHOLD: u32 = 500;
+pub const TIER4_INVOCATION_THRESHOLD: u32 = 100;
+pub const TIER4_MIN_INVOCATION_THRESHOLD: u32 = 50;
+pub const TIER4_COMPILE_THRESHOLD: u32 = 250;
+pub const TIER4_BACKEDGE_THRESHOLD: u32 = 1000;
 pub const TIER3_LOAD_FEEDBACK: i32 = 5;
 pub const TIER4_LOAD_FEEDBACK: i32 = 3;
 pub const TIER3_DELAY_ON: usize = 10_000;

@@ -308,12 +308,15 @@ impl<'a> BytecodeGraphBuilder<'a> {
         b.halt = b.gvn.alloc(Opcode::Halt, vec![]);
         b.build_cfg(method);
         b.build_exception_edges(method);
-        if let Some(osr) = osr_spec {
-            b.restrict_to_osr(method, osr, start);
-        } else if std::env::var_os("JVM25_NO_ENTRY_SEED").is_none() {
-            b.seed_method_entry(method, start);
-        }
-        for i in 0..b.blocks.len() {
+        let root = if let Some(osr) = osr_spec {
+            b.restrict_to_osr(method, osr, start)
+        } else {
+            if std::env::var_os("JVM25_NO_ENTRY_SEED").is_none() {
+                b.seed_method_entry(method, start);
+            }
+            0
+        };
+        for i in b.rpo_order(root) {
             b.process_block(i, method, start);
         }
         b.finish();
@@ -639,13 +642,13 @@ impl<'a> BytecodeGraphBuilder<'a> {
     /// seeds the entry block's frame from marshal-buffer inputs.  The
     /// seed is injected as an extra already-delivered predecessor so
     /// the normal merge/phi machinery treats it like any other edge.
-    fn restrict_to_osr(&mut self, method: &MethodCode, osr: &OsrSpec, start: NodeId) {
+    fn restrict_to_osr(&mut self, method: &MethodCode, osr: &OsrSpec, start: NodeId) -> usize {
         let entry_bci = osr.entry_bci as usize;
         let Some(entry) = self.blocks.iter().position(|b| b.start == entry_bci) else {
             self.result
                 .unsupported
                 .push(format!("osr: bci {} is not a block start", osr.entry_bci));
-            return;
+            return 0;
         };
         let n = self.blocks.len();
 
@@ -793,6 +796,73 @@ impl<'a> BytecodeGraphBuilder<'a> {
                 stack,
             },
         );
+        entry
+    }
+
+    /// Reverse postorder of CFG blocks starting at `root` (over normal
+    /// successors and exception handler edges) so loop headers and blocks
+    /// reachable via backward jumps (notably OSR outer loops) are visited
+    /// after their incoming predecessors deliver frames.
+    fn rpo_order(&self, root: usize) -> Vec<usize> {
+        let n = self.blocks.len();
+        if n == 0 || root >= n {
+            return (0..n).collect();
+        }
+        let mut exc_succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+        if !self.exc_at.is_empty() {
+            let mut bci_to_block = vec![usize::MAX; self.code.len().saturating_add(1)];
+            for (bi, blk) in self.blocks.iter().enumerate() {
+                for bci in blk.start..blk.end.min(bci_to_block.len()) {
+                    bci_to_block[bci] = bi;
+                }
+            }
+            for (&bci, eids) in &self.exc_at {
+                if bci < bci_to_block.len() {
+                    let bi = bci_to_block[bci];
+                    if bi < n {
+                        for &eid in eids {
+                            let hb = self.exc_edges[eid].handler_block;
+                            if hb < n && !exc_succs[bi].contains(&hb) {
+                                exc_succs[bi].push(hb);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut visited = vec![false; n];
+        let mut postorder = Vec::with_capacity(n);
+        let mut stack: Vec<(usize, usize)> = vec![(root, 0)];
+        visited[root] = true;
+        while let Some((b, idx)) = stack.last_mut() {
+            let b = *b;
+            let n_norm = self.blocks[b].succs.len();
+            let total = n_norm + exc_succs[b].len();
+            if *idx < total {
+                let target = if *idx < n_norm {
+                    self.blocks[b].succs[*idx].target
+                } else {
+                    exc_succs[b][*idx - n_norm]
+                };
+                *idx += 1;
+                if target < n && !visited[target] {
+                    visited[target] = true;
+                    stack.push((target, 0));
+                }
+            } else {
+                stack.pop();
+                postorder.push(b);
+            }
+        }
+        postorder.reverse();
+        if postorder.len() < n {
+            for i in 0..n {
+                if !visited[i] {
+                    postorder.push(i);
+                }
+            }
+        }
+        postorder
     }
 
     /// Injects the implicit method-entry edge into the block containing
@@ -1386,9 +1456,21 @@ impl<'a> BytecodeGraphBuilder<'a> {
                         self.push(frame, n, false);
                     }
                     None => {
-                        self.unsupported(bci, "ldc unresolved");
-                        let n = self.gvn.con_i(0);
-                        self.push(frame, n, false);
+                        if self.ctx.sites.contains_key(&idx) {
+                            let site = self.site_node(idx);
+                            let n = self.gvn.alloc(
+                                Opcode::Ldc(idx as u32),
+                                vec![frame.mem, frame.ctrl, site],
+                            );
+                            frame.ctrl = n;
+                            frame.mem = n;
+                            self.push(frame, n, false);
+                            self.maybe_throw(bci, n, frame);
+                        } else {
+                            self.unsupported(bci, "ldc unresolved");
+                            let n = self.gvn.con_i(0);
+                            self.push(frame, n, false);
+                        }
                     }
                 }
             }

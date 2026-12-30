@@ -51,12 +51,9 @@ pub(crate) fn copy<'a>(loader: &ClassLoader<'a>, args: &[Value<'a>; 5]) -> io::R
                     Long
                 );
             } else {
-                let (prefix, suffix) = arrays.split_at_mut(source.max(target));
-                let (src, dst) = if source < target {
-                    (&prefix[source], &mut suffix[0])
-                } else {
-                    (&suffix[0], &mut prefix[target])
-                };
+                let (src, dst) = arrays
+                    .get_two_mut(source, target)
+                    .ok_or_else(|| Error::other("Invalid array reference"))?;
                 copyElements!(
                     src, dst; Boolean, Char, Float, Double, Byte, Short, Int, Long
                 );

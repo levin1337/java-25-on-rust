@@ -21,7 +21,9 @@
 pub mod runtime;
 pub mod stubs;
 
-pub use runtime::{jit_stats, signature_supported, try_invoke, CompiledResult};
+pub use runtime::{
+    jit_stats, signature_supported, try_invoke, try_invoke_with_loader, CompiledResult,
+};
 pub use stubs::{
     ExecutableMeta, publish_executable, publish_executable_meta, stub_map, stub_map_no_unwind,
 };

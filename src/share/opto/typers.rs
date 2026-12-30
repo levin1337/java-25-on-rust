@@ -142,7 +142,7 @@ pub fn node_value_type(gvn: &PhaseGVN, id: NodeId, types: &[Type]) -> Type {
         | Opcode::StoreB
         | Opcode::StoreC
         | Opcode::StoreS => Type::Memory,
-        Opcode::New(_) => Type::inst_ptr(None),
+        Opcode::New(_) | Opcode::Ldc(_) => Type::inst_ptr(None),
         Opcode::NewArray(_) | Opcode::NewArrayRef(_) | Opcode::MultianewArray => {
             Type::inst_ptr(None)
         }

@@ -94,7 +94,6 @@ pub fn operand_ranges(code: &[u8], bci: usize) -> Vec<(usize, usize)> {
             push(2, 3);              // iinc: u1 index, i8 const
         }
         0x99..=0xa8 | 0xc6 | 0xc7 => push(1, 3), // if*, goto, jsr: i16 offset
-        0xa9 => push(1, 2),          // ret: u1
         0xaa => {
             // tableswitch: padding to 4-byte boundary then default,
             // low, high and (high-low+1) offsets.
@@ -139,10 +138,10 @@ pub fn operand_ranges(code: &[u8], bci: usize) -> Vec<(usize, usize)> {
             push(1, 2);
             if let Some(&sub) = code.get(bci + 1) {
                 match sub {
-                    0x15..=0x19 | 0x36..=0x3a | 0xa9 => push(2, 6), // u2 index
+                    0x15..=0x19 | 0x36..=0x3a | 0xa9 => push(2, 4), // u2 index
                     0x84 => {
-                        push(2, 6);
-                        push(6, 8);  // wide iinc: u2 index, i16 const
+                        push(2, 4);
+                        push(4, 6);  // wide iinc: u2 index, i16 const
                     }
                     _ => {}
                 }

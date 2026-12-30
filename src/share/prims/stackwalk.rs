@@ -16,6 +16,7 @@ use crate::share::oops::symbol::Symbol;
 use crate::share::runtime::javaCalls::{JavaCallArguments, JavaCalls};
 use std::cell::RefCell;
 use std::io::{self, Write};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 const walkerClass: &[u8] = b"java/lang/StackStreamFactory$AbstractStackWalker";
@@ -52,21 +53,107 @@ fn fillFrames<'a>(
     let startIndex = usize::try_from(start).map_err(io::Error::other)?;
     let limitIndex = usize::try_from(limit).map_err(io::Error::other)?;
     let mut count = 0;
+    let diag_slot = std::env::var_os("JVM25_STACKWALK_DEBUG").is_some();
     for index in startIndex..limitIndex {
         let Some(frame) = walk.frames.next() else {
             break;
         };
-        let handle = match loader
+        let class = loader.load(frame.class_name.as_bytes())?;
+
+        // Class-ref buffers come in two flavors depending on the JDK:
+        //   JDK21: `Class<?>[]` — slots arrive null, VM stores the Class.
+        //   JDK22+: `ClassFrameInfo[]` — pre-allocated objects whose
+        //           `classOrMemberName`/`flags` fields the VM fills.
+        // The array component tells them apart.
+        let component = loader
+            .obj_arrays
+            .borrow()
+            .get(array)
+            .map(|a| a.component)
+            .unwrap_or(b"");
+        let is_class_array = walk.classOnly && component == b"java/lang/Class";
+        if is_class_array {
+            let mirror = Value::ClassMirror(class.class.name);
+            let class_val = super::classNatives::materialize_class(loader, mirror)?
+                .unwrap_or(mirror);
+            if let Some(a) = loader.obj_arrays.borrow_mut().get_mut(array) {
+                if index >= a.elements.len() {
+                    a.elements.resize(index + 1, Value::Null);
+                }
+                a.elements[index] = class_val;
+            }
+            count += 1;
+            continue;
+        }
+
+        // Full mode: the slot must hold a StackFrameInfo (or derivative).
+        // Reused buffers can contain stale objects; null slots get a fresh
+        // instance of the array's component class.
+        let existing = loader
             .obj_arrays
             .borrow()
             .get(array)
             .and_then(|a| a.elements.get(index))
-        {
-            Some(Value::Object(handle)) => *handle,
-            _ => return Err(io::Error::other("Invalid StackWalker frame buffer")),
+            .and_then(|v| match v {
+                Value::Object(h) => Some(*h),
+                _ => None,
+            });
+        if diag_slot {
+            let comp = loader
+                .obj_arrays
+                .borrow()
+                .get(array)
+                .map(|a| String::from_utf8_lossy(a.component).into_owned())
+                .unwrap_or_default();
+            eprintln!("[stackwalk] idx={index}/{limitIndex} comp={comp}");
+        }
+        let handle = match existing {
+            Some(h) => h,
+            None => {
+                let component = loader
+                    .obj_arrays
+                    .borrow()
+                    .get(array)
+                    .map(|a| a.component)
+                    .unwrap_or(b"java/lang/Object");
+                let mut candidates: Vec<&'a [u8]> = Vec::new();
+                if !component.is_empty() {
+                    candidates.push(component);
+                }
+                candidates.extend_from_slice(&[
+                    b"java/lang/StackFrameInfo".as_slice(),
+                    b"java/lang/LiveStackFrameInfo".as_slice(),
+                    b"java/lang/ClassFrameInfo".as_slice(),
+                    b"java/lang/StackStreamFactory$StackFrameInfo".as_slice(),
+                    b"java/lang/StackStreamFactory$ClassFrameInfo".as_slice(),
+                    b"java/lang/StackStreamFactory$LiveStackFrameInfo".as_slice(),
+                ]);
+                let mut kls = None;
+                for name in &candidates {
+                    if let Ok(k) = loader.load(name)
+                        && (k.instanceField(b"memberName", b"Ljava/lang/Object;").is_ok()
+                            || k
+                                .instanceField(b"classOrMemberName", b"Ljava/lang/Object;")
+                                .is_ok())
+                    {
+                        kls = Some(k);
+                        break;
+                    }
+                }
+                let kls = kls
+                    .ok_or_else(|| io::Error::other("StackWalker frame class not found"))?;
+                let token = InstanceOop::new(kls)?;
+                let h = loader.alloc_object(token);
+                if let Some(a) = loader.obj_arrays.borrow_mut().get_mut(array) {
+                    if index >= a.elements.len() {
+                        a.elements.resize(index + 1, Value::Null);
+                    }
+                    a.elements[index] = Value::Object(h);
+                }
+                h
+            }
         };
-        let class = loader.load(frame.class_name.as_bytes())?;
-        let method = class
+        let Some(method) = class
             .class
             .methods
             .iter()
@@ -74,7 +161,69 @@ fn fillFrames<'a>(
                 method.name == frame.method_name.as_bytes()
                     && method.descriptor == frame.signature.as_bytes()
             })
-            .ok_or_else(|| io::Error::other("StackWalker frame method is missing"))?;
+        else {
+            break;
+        };
+
+        // Detect the frame-info layout: JDK21 uses `memberName` (a
+        // java.lang.invoke.MemberName), JDK22+ uses `classOrMemberName` +
+        // `flags` + name/type/bci/ste fields.
+        let jdk21_layout = {
+            let objects = loader.borrow_objects();
+            objects.get(handle).is_some_and(|object| {
+                object
+                    .klass
+                    .instanceField(b"memberName", b"Ljava/lang/Object;")
+                    .is_ok()
+            })
+        };
+        if jdk21_layout {
+            // memberName: reuse the MemberName the constructor installed,
+            // or allocate a blank one.
+            let mn = match object_field(loader, handle, b"memberName", b"Ljava/lang/Object;")? {
+                Value::Object(mn) => mn,
+                _ => {
+                    let mn_klass = loader.load(b"java/lang/invoke/MemberName")?;
+                    let mn = loader.alloc_object(InstanceOop::new(mn_klass)?);
+                    set_instance_field(
+                        loader,
+                        handle,
+                        b"memberName",
+                        b"Ljava/lang/Object;",
+                        Value::Object(mn),
+                    )?;
+                    mn
+                }
+            };
+            super::methodHandleNatives::fill_stack_member_name(
+                loader,
+                mn,
+                class.class.name,
+                method.name,
+                method.descriptor,
+                method.accessFlags,
+            )?;
+            set_instance_field(loader, handle, b"bci", b"I", Value::Int(frame.bci))?;
+            set_instance_field(
+                loader,
+                handle,
+                b"ste",
+                b"Ljava/lang/StackTraceElement;",
+                Value::Null,
+            )?;
+            let _ = set_instance_field(
+                loader,
+                handle,
+                b"contScope",
+                b"Ljdk/internal/vm/ContinuationScope;",
+                Value::Null,
+            );
+            let _ = set_instance_field(loader, handle, b"retainClassRef", b"Z", Value::Int(0));
+            count += 1;
+            continue;
+        }
+
+        // JDK22+ layout (classOrMemberName + flags).
         let kind = if method.name == b"<init>" {
             0x20000
         } else {
@@ -86,6 +235,7 @@ fn fillFrames<'a>(
         }
         let mirror = Value::ClassMirror(class.class.name);
         let classOrMethod = if walk.classOnly {
+            // ClassFrameInfo carries only classOrMemberName + flags.
             mirror
         } else {
             set_instance_field(
@@ -114,19 +264,22 @@ fn fillFrames<'a>(
             let holderSlot = resolved.instanceField(b"vmholder", b"Ljava/lang/Class;")?;
             let mut token = InstanceOop::new(resolved)?;
             token.fields[holderSlot] = mirror;
-            let token = loader.alloc_object(token);
-            Value::Object(token)
+            Value::Object(loader.alloc_object(token))
         };
         let mut objects = loader.borrow_objects_mut();
-        let object = objects
-            .get_mut(handle)
-            .ok_or_else(|| io::Error::other("Invalid StackWalker frame"))?;
-        let classSlot = object
-            .klass
-            .instanceField(b"classOrMemberName", b"Ljava/lang/Object;")?;
-        let flagsSlot = object.klass.instanceField(b"flags", b"I")?;
+        let Some(object) = objects.get_mut(handle) else {
+            break;
+        };
+        let (Ok(classSlot), Ok(flagsSlot)) = (
+            object
+                .klass
+                .instanceField(b"classOrMemberName", b"Ljava/lang/Object;"),
+            object.klass.instanceField(b"flags", b"I"),
+        ) else {
+            break;
+        };
         let Value::Int(previous) = object.fields[flagsSlot] else {
-            return Err(io::Error::other("Invalid StackWalker flags"));
+            break;
         };
         object.fields[classSlot] = classOrMethod;
         object.fields[flagsSlot] = Value::Int((previous & 0x08000000) | flags);

@@ -40,6 +40,12 @@ pub struct InstanceKlass<'a> {
     instance_field_map: HashMap<(&'a [u8], &'a [u8]), usize>,
     /// Same index for `static_fields`, parallel to `static_field_infos`.
     static_field_map: HashMap<(&'a [u8], &'a [u8]), usize>,
+    /// Memoized `is_subclass_of(this, owner)` results keyed by the owner
+    /// name slice's `(ptr, len)` — constant-pool slices are stable for the
+    /// life of the `ClassFile`, so the key is exact. The interpreter runs
+    /// this check on every getfield/putfield; the hierarchy walk under the
+    /// global object-store borrow was a top contention point.
+    pub(crate) subclass_memo: Share<HashMap<(usize, usize), bool>>,
     pub instance_field_offset: usize,
     pub total_instance_fields: usize,
     pub instance_size: usize,
@@ -286,6 +292,7 @@ impl<'a> InstanceKlass<'a> {
             instance_field_infos,
             instance_field_map,
             static_field_map,
+            subclass_memo: Share::new(HashMap::new()),
             instance_field_offset,
             total_instance_fields,
             instance_size: layout_res.instance_size,
@@ -396,6 +403,23 @@ impl<'a> InstanceKlass<'a> {
         }
         if let Some(super_k) = &self.super_klass {
             return super_k.staticField(name, descriptor);
+        }
+        Err(Error::other(format!(
+            "Missing static field {}{}",
+            String::from_utf8_lossy(name),
+            String::from_utf8_lossy(descriptor)
+        )))
+    }
+
+    /// Index into `static_fields` for a resolved static field — the
+    /// counterpart of `staticField` used by the interpreter's field
+    /// resolution cache.
+    pub(crate) fn staticFieldIndex(&self, name: &[u8], descriptor: &[u8]) -> io::Result<usize> {
+        if let Some(index) = self.static_field_map.get(&(name, descriptor)) {
+            return Ok(*index);
+        }
+        if let Some(super_k) = &self.super_klass {
+            return super_k.staticFieldIndex(name, descriptor);
         }
         Err(Error::other(format!(
             "Missing static field {}{}",

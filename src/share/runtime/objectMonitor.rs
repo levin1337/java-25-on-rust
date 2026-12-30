@@ -106,8 +106,29 @@ impl ObjectMonitor {
                         // the thread's frames are frozen while it waits.
                         crate::share::memory::heap::quiesce();
                         blocked = true;
+                        if std::env::var_os("JVM25_BLOCKTRACE").is_some() {
+                            eprintln!(
+                                "[block] monitor-enter-wait tid={thread_id} owner={:?}",
+                                state.owner
+                            );
+                        }
                     }
-                    self.cond.wait(&mut state);
+                    // Timed wait: predicates are re-checked under the
+                    // mutex so a lost notify can only cost latency, and
+                    // a 30s re-report exposes wedges where the owner
+                    // never releases.
+                    let _ = self
+                        .cond
+                        .wait_for(&mut state, std::time::Duration::from_secs(30));
+                    if blocked
+                        && std::env::var_os("JVM25_BLOCKTRACE").is_some()
+                        && state.owner.is_some()
+                    {
+                        eprintln!(
+                            "[block] monitor-enter-wait tid={thread_id} owner={:?} still-waiting",
+                            state.owner
+                        );
+                    }
                     state.entry_waiters = state.entry_waiters.saturating_sub(1);
                 }
             }
@@ -212,7 +233,12 @@ impl ObjectMonitor {
                     return Ok(saved_recursions);
                 }
                 Some(_) => {
-                    self.cond.wait(&mut state);
+                    // Timed re-check: spurious wakeups are harmless (the
+                    // loop re-tests the predicate), and a stuck owner
+                    // becomes visible instead of parking forever.
+                    let _ = self
+                        .cond
+                        .wait_for(&mut state, std::time::Duration::from_secs(30));
                 }
             }
         }

@@ -10,7 +10,9 @@ use super::bytecodes;
 use super::linkResolver::LinkResolver;
 use super::numeric;
 use crate::classfile::decodeString;
-use crate::share::classfile::classLoader::{CallSiteKey, ClassLoader};
+use crate::share::classfile::classLoader::{
+    CallSiteKey, ClassLoader, FieldResolution, FieldSiteKey,
+};
 use crate::share::classfile::systemDictionary::SystemDictionary;
 use crate::share::oops::instanceOop::InstanceOop;
 use crate::share::oops::{arrayKlass::ArrayKlass, typeArrayOop::Element};
@@ -2537,13 +2539,28 @@ fn step<'a>(
                     frame.push(Value::Int(value))?;
                     return Ok(Step::Continue);
                 }
-                let target = loader
-                    .load(owner)
-                    .and_then(|klass| klass.staticFieldOwner(name, descriptor))
-                    .map_err(|error| linkageExc(loader, output, depth, error))?;
-                let field = target
-                    .staticField(name, descriptor)
-                    .map_err(|error| linkageExc(loader, output, depth, error))?;
+                let key = FieldSiteKey::new(11, owner, name, descriptor);
+                let cached = loader.field_cache.borrow().get(&key).cloned();
+                let (target, field_index) = match cached {
+                    Some(FieldResolution::Static(target, index)) => (target, index),
+                    _ => {
+                        let target = loader
+                            .load(owner)
+                            .and_then(|klass| klass.staticFieldOwner(name, descriptor))
+                            .map_err(|error| linkageExc(loader, output, depth, error))?;
+                        let index = target
+                            .staticFieldIndex(name, descriptor)
+                            .map_err(|error| linkageExc(loader, output, depth, error))?;
+                        loader.field_cache.borrow_mut().insert(
+                            key,
+                            FieldResolution::Static(Arc::clone(&target), index),
+                        );
+                        (target, index)
+                    }
+                };
+                let Some(field) = target.static_fields.get(field_index) else {
+                    return Err(Error::other("Invalid static field slot"));
+                };
                 initialize(loader, &target, output, depth + 1)?;
                 if opcode == 0xb3 {
                     let mut value = frame.pop()?;
@@ -2627,31 +2644,62 @@ fn step<'a>(
                     let Some(object) = objects.get(handle) else {
                         return Err(Error::other("Invalid object reference"));
                     };
-                    (
-                        SystemDictionary::is_subclass_of(&object.klass, owner),
-                        object.klass.clone(),
-                    )
+                    // Memoized subclass check: the hierarchy walk ran under
+                    // the global object-store borrow on every field access.
+                    // The owner name slice comes from the constant pool and
+                    // is pointer-stable, so (ptr, len) is an exact key.
+                    let okey = (owner.as_ptr() as usize, owner.len());
+                    let memo_hit = object.klass.subclass_memo.borrow().get(&okey).copied();
+                    let ok = match memo_hit {
+                        Some(v) => v,
+                        None => {
+                            let v =
+                                SystemDictionary::is_subclass_of(&object.klass, owner);
+                            object
+                                .klass
+                                .subclass_memo
+                                .borrow_mut()
+                                .insert(okey, v);
+                            v
+                        }
+                    };
+                    (ok, object.klass.clone())
                 };
                 if !receiver_ok {
                     return Err(Error::other("Unsupported field receiver class"));
                 }
-                let ownerKlass = loader.load(owner)?;
-                let index = match ownerKlass.instanceField(name, descriptor) {
-                    Ok(index) => index,
-                    Err(error) => {
-                        if interpreterFlags().traceField {
-                            eprintln!(
-                                "[field-miss] owner={} name={} desc={} obj_klass={} in {}.{} pc={}",
-                                String::from_utf8_lossy(owner),
-                                String::from_utf8_lossy(name),
-                                String::from_utf8_lossy(descriptor),
-                                String::from_utf8_lossy(obj_klass.class.name),
-                                String::from_utf8_lossy(frame.owner),
-                                String::from_utf8_lossy(frame.code.name),
-                                pc,
-                            );
-                        }
-                        return Err(error);
+                let key = FieldSiteKey::new(10, owner, name, descriptor);
+                // Clone out before matching: a `ShareRef` temporary in
+                // the scrutinee would stay borrowed for the whole match
+                // and panic the `borrow_mut` insert below.
+                let cached_field = loader.field_cache.borrow().get(&key).cloned();
+                let index = match cached_field {
+                    Some(FieldResolution::Instance(_, slot)) => slot,
+                    _ => {
+                        let ownerKlass = loader.load(owner)?;
+                        let index = match ownerKlass.instanceField(name, descriptor) {
+                            Ok(index) => index,
+                            Err(error) => {
+                                if interpreterFlags().traceField {
+                                    eprintln!(
+                                        "[field-miss] owner={} name={} desc={} obj_klass={} in {}.{} pc={}",
+                                        String::from_utf8_lossy(owner),
+                                        String::from_utf8_lossy(name),
+                                        String::from_utf8_lossy(descriptor),
+                                        String::from_utf8_lossy(obj_klass.class.name),
+                                        String::from_utf8_lossy(frame.owner),
+                                        String::from_utf8_lossy(frame.code.name),
+                                        pc,
+                                    );
+                                }
+                                return Err(error);
+                            }
+                        };
+                        loader.field_cache.borrow_mut().insert(
+                            key,
+                            FieldResolution::Instance(ownerKlass, index),
+                        );
+                        index
                     }
                 };
                 if let Some(mut val) = value {

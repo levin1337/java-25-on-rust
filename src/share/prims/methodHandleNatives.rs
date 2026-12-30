@@ -661,6 +661,55 @@ fn natives_expand<'a>(loader: &ClassLoader<'a>, arguments: &[Value<'a>]) -> io::
     Ok(())
 }
 
+/// Fills a `java.lang.invoke.MemberName` for stack walking (JDK21
+/// `StackFrameInfo.memberName`). Seeds clazz/name/type/flags the way
+/// HotSpot's `stack_walk` does; inspection-only accessors
+/// (`JLIA.getName`/`getMethodType`/`getDeclaringClass`/`isNative`) never
+/// touch `method`/`resolution`, so a full `resolve` is unnecessary.
+pub(crate) fn fill_stack_member_name<'a>(
+    loader: &ClassLoader<'a>,
+    mn: usize,
+    class_name: &'a [u8],
+    member_name: &'a [u8],
+    descriptor: &'a [u8],
+    access_flags: u16,
+) -> io::Result<()> {
+    let is_ctor = member_name == b"<init>";
+    let kind_bits = if is_ctor { IS_CONSTRUCTOR } else { IS_METHOD };
+    let ref_kind = if is_ctor {
+        REF_NEW_INVOKE_SPECIAL
+    } else if access_flags & ACC_STATIC != 0 {
+        REF_INVOKE_STATIC
+    } else {
+        REF_INVOKE_VIRTUAL
+    };
+    let flags = (access_flags as u32) | kind_bits | (ref_kind << REF_KIND_SHIFT);
+    set_object_field(
+        loader,
+        mn,
+        b"clazz",
+        b"Ljava/lang/Class;",
+        Value::ClassMirror(class_name),
+    )?;
+    set_object_field(
+        loader,
+        mn,
+        b"name",
+        b"Ljava/lang/String;",
+        Value::String(member_name),
+    )?;
+    set_object_field(
+        loader,
+        mn,
+        b"type",
+        b"Ljava/lang/Object;",
+        Value::String(descriptor),
+    )?;
+    set_object_field(loader, mn, b"flags", b"I", Value::Int(flags as i32))?;
+    set_object_field(loader, mn, b"resolution", b"Ljava/lang/Object;", Value::Null)?;
+    Ok(())
+}
+
 fn natives_resolve<'a>(loader: &ClassLoader<'a>, arguments: &[Value<'a>]) -> io::Result<Value<'a>> {
     let Some(&Value::Object(mn)) = arguments.first() else {
         return Err(invalid("MethodHandleNatives.resolve arguments"));

@@ -13,6 +13,8 @@ mod crash_handler {
     const EXCEPTION_ACCESS_VIOLATION: u32 = 0xC000_0005;
     const EXCEPTION_ILLEGAL_INSTRUCTION: u32 = 0xC000_001D;
     const EXCEPTION_STACK_OVERFLOW: u32 = 0xC000_00FD;
+    const EXCEPTION_STACK_BUFFER_OVERRUN: u32 = 0xC000_0409;
+    const EXCEPTION_HEAP_CORRUPTION: u32 = 0xC000_0374;
     const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
 
     #[repr(C)]
@@ -42,15 +44,21 @@ mod crash_handler {
                 return EXCEPTION_CONTINUE_SEARCH;
             }
             let record = &*record_ptr;
-            let kind = match record.code {
-                EXCEPTION_ACCESS_VIOLATION => "AV",
-                EXCEPTION_ILLEGAL_INSTRUCTION => "ILL",
-                EXCEPTION_STACK_OVERFLOW => "SOF",
+            let (kind, access, _rw) = match record.code {
+                EXCEPTION_ACCESS_VIOLATION => ("AV", record.params.get(1).copied().unwrap_or(0), record.params.first().copied().unwrap_or(0)),
+                EXCEPTION_ILLEGAL_INSTRUCTION => ("ILL", 0, 0),
+                EXCEPTION_STACK_OVERFLOW => ("SOF", 0, 0),
+                // __fastfail: params[0] is the fast-fail code
+                // (1=stack cookie, 2=vtguard, 7=fatal app exit, ...).
+                EXCEPTION_STACK_BUFFER_OVERRUN => (
+                    "FASTFAIL",
+                    record.params.first().copied().unwrap_or(0),
+                    0,
+                ),
+                EXCEPTION_HEAP_CORRUPTION => ("HEAPCORRUPT", 0, 0),
                 _ => return EXCEPTION_CONTINUE_SEARCH,
             };
             let rip = record.address as usize;
-            let access = record.params.get(1).copied().unwrap_or(0);
-            let rw = record.params.first().copied().unwrap_or(0);
             let cache = jvm25_rust::share::code::codeCache::CodeCache::global();
             let where_ = if let Some(nm) = cache.find_nmethod_at_address(rip) {
                 format!(
@@ -109,15 +117,14 @@ mod crash_handler {
                 }
             }
             eprintln!(
-                "[crash] {kind} tid={tid} rip={rip:#x} {}={access:#x} -> {where_} stk:{stk}",
-                if rw == 0 { "read" } else { "write" }
+                "[crash] {kind} tid={tid} rip={rip:#x} param0={access:#x} {where_} stk:{stk}"
             );
             let _ = std::fs::write(
                 std::env::current_exe()
                     .ok()
                     .and_then(|p| p.parent().map(|d| d.join("crash.log")))
                     .unwrap_or_else(|| "crash.log".into()),
-                format!("{kind} rip={rip:#x} rw={rw} access={access:#x} {where_}\n"),
+                format!("{kind} rip={rip:#x} param0={access:#x} {where_}\n"),
             );
         }
         EXCEPTION_CONTINUE_SEARCH

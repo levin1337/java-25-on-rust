@@ -192,6 +192,48 @@ pub enum ClassSource {
 /// 'a-lifetime slices inside parsed class files and canonical `Arc`
 /// `InstanceKlass` allocations that live in `classes`/`lambda_cache`
 /// forever, so the key is stable for the loader's lifetime.
+/// Key for `field_cache`: constant-pool slice identity.  Slices point
+/// into per-class storage that is never freed or mutated, so equal
+/// pointers mean the same NameAndType/Fieldref across the whole heap.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct FieldSiteKey {
+    pub kind: u8,
+    pub owner_ptr: usize,
+    pub owner_len: usize,
+    pub name_ptr: usize,
+    pub name_len: usize,
+    pub desc_ptr: usize,
+    pub desc_len: usize,
+}
+
+impl FieldSiteKey {
+    pub(crate) fn new(
+        kind: u8,
+        owner: &[u8],
+        name: &[u8],
+        descriptor: &[u8],
+    ) -> Self {
+        Self {
+            kind,
+            owner_ptr: owner.as_ptr() as usize,
+            owner_len: owner.len(),
+            name_ptr: name.as_ptr() as usize,
+            name_len: name.len(),
+            desc_ptr: descriptor.as_ptr() as usize,
+            desc_len: descriptor.len(),
+        }
+    }
+}
+
+/// Cached field resolution: the declaring class plus the slot.
+/// `Instance` slots index `InstanceOop.fields`; `Static` indices index
+/// `InstanceKlass.static_fields` (parallel to `static_field_infos`).
+#[derive(Clone)]
+pub(crate) enum FieldResolution<'a> {
+    Instance(Arc<InstanceKlass<'a>>, usize),
+    Static(Arc<InstanceKlass<'a>>, usize),
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct CallSiteKey {
     kind: u8,
@@ -295,6 +337,10 @@ pub struct ClassLoader<'a> {
     pub(crate) condy_values: Share<HashMap<(Vec<u8>, u32), Value<'a>>>,
     /// Cooperative Java thread registry (see runtime::threading).
     pub(crate) java_threads: Share<HashMap<usize, crate::share::runtime::threading::JavaThreadInfo>>,
+    /// Lock-free-enough `handle -> java tid` mirror used by `Unsafe.unpark`:
+    /// a plain `Mutex` (never held across blocking work) so wakeups cannot
+    /// stall behind `java_threads` Share-borrow contention.
+    pub(crate) thread_tids: std::sync::Mutex<HashMap<usize, u64>>,
     pub(crate) scopedValueCaches: Share<HashMap<usize, usize>>,
     /// FIFO of thread object handles ready to run.
     pub(crate) thread_ready: Share<VecDeque<usize>>,
@@ -333,6 +379,12 @@ pub struct ClassLoader<'a> {
     /// Method resolution is deterministic per receiver class, so hits skip
     /// the vtable scan and `Code::parse` on every call.
     pub(crate) invoke_cache: Share<HashMap<CallSiteKey, (Arc<InstanceKlass<'a>>, Code<'a>, u16)>>,
+    /// Resolved getfield/putfield/getstatic/putstatic targets keyed by
+    /// constant-pool slice identity.  Field resolution is deterministic
+    /// per (owner,name,descriptor) — class hierarchy is immutable after
+    /// load — so hits skip `loader.load` + the hierarchy walk on every
+    /// field access, which is the interpreter's hottest path.
+    pub(crate) field_cache: Share<HashMap<FieldSiteKey, FieldResolution<'a>>>,
     /// Memoized `native_declaring_owner` results: (owner,name,descriptor)
     /// slice pointers -> declaring class name or None. Class hierarchy is
     /// immutable after load, so results never change.
@@ -640,6 +692,7 @@ impl<'a> ClassLoader<'a> {
             indy_targets: Share::new(HashMap::new()),
             condy_values: Share::new(HashMap::new()),
             java_threads: Share::new(HashMap::new()),
+            thread_tids: std::sync::Mutex::new(HashMap::new()),
             scopedValueCaches: Share::new(HashMap::new()),
             thread_ready: Share::new(VecDeque::new()),
             current_java_thread: Share::new(None),
@@ -654,6 +707,7 @@ impl<'a> ClassLoader<'a> {
             nest_host_overrides: Share::new(HashMap::new()),
             defining_loaders: Share::new(HashMap::new()),
             invoke_cache: Share::new(HashMap::new()),
+            field_cache: Share::new(HashMap::new()),
             native_declaring_cache: Share::new(HashMap::new()),
             loader_type: ClassLoaderType::AppLoader,
         })
@@ -740,6 +794,7 @@ impl<'a> ClassLoader<'a> {
             indy_targets: Share::new(HashMap::new()),
             condy_values: Share::new(HashMap::new()),
             java_threads: Share::new(HashMap::new()),
+            thread_tids: std::sync::Mutex::new(HashMap::new()),
             scopedValueCaches: Share::new(HashMap::new()),
             thread_ready: Share::new(VecDeque::new()),
             current_java_thread: Share::new(None),
@@ -754,6 +809,7 @@ impl<'a> ClassLoader<'a> {
             nest_host_overrides: Share::new(HashMap::new()),
             defining_loaders: Share::new(HashMap::new()),
             invoke_cache: Share::new(HashMap::new()),
+            field_cache: Share::new(HashMap::new()),
             native_declaring_cache: Share::new(HashMap::new()),
             loader_type: ClassLoaderType::AppLoader,
         })
@@ -810,6 +866,7 @@ impl<'a> ClassLoader<'a> {
         let handle = arena.len();
         arena.push(value);
         live.push(true);
+        crate::share::memory::heap::note_arena_slot();
         handle
     }
 

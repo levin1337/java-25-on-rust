@@ -644,6 +644,7 @@ mod win {
         #[link_name = "GetDeviceCaps"]
         fn GetDeviceCaps3(dc: Hwnd, index: i32) -> i32;
         fn ExtEscape(dc: Hwnd, escape: i32, in_count: i32, in_data: *const c_void, out_count: i32, out_data: *mut c_void) -> i32;
+        #[link_name = "ResetDCW"]
         fn ResetDC(dc: Hwnd, devmode: *const c_void) -> Hwnd;
         fn GetTextExtentPoint32W2(dc: Hwnd, str_: *const u16, count: i32, size: *mut Size) -> i32;
         fn GetGlyphIndicesW(dc: Hwnd, str_: *const u16, len: i32, indices: *mut u16, flags: u32) -> i32;

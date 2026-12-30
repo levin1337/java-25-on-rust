@@ -118,6 +118,10 @@ pub struct StubSite {
     pub name_len: usize,
     pub desc: *const u8,
     pub desc_len: usize,
+    /// Inline cache: resolved instance field slot index (`-1` = unresolved).
+    pub cached_field_index: std::sync::atomic::AtomicI32,
+    /// Inline cache: last verified receiver `InstanceKlass` pointer for monomorphic fast-path.
+    pub cached_klass_ptr: std::sync::atomic::AtomicUsize,
 }
 
 impl StubSite {
@@ -144,6 +148,13 @@ static STUB_SITES: std::sync::OnceLock<
     std::sync::RwLock<std::collections::HashSet<u64>>,
 > = std::sync::OnceLock::new();
 
+thread_local! {
+    /// Lock-free 128-entry direct-mapped cache of validated `StubSite` pointers.
+    /// `StubSite`s are leaked for process lifetime so cached entries never go stale.
+    static STUB_SITE_TLS_CACHE: [std::cell::Cell<u64>; 128] =
+        const { [const { std::cell::Cell::new(0) }; 128] };
+}
+
 fn stub_sites() -> &'static std::sync::RwLock<std::collections::HashSet<u64>> {
     STUB_SITES.get_or_init(|| std::sync::RwLock::new(std::collections::HashSet::new()))
 }
@@ -154,8 +165,26 @@ pub fn register_stub_site(ptr: u64) {
     }
 }
 
+#[inline]
 pub fn is_stub_site(ptr: u64) -> bool {
-    ptr != 0 && stub_sites().read().unwrap().contains(&ptr)
+    if ptr == 0 {
+        return false;
+    }
+    let hit = STUB_SITE_TLS_CACHE.with(|cache| {
+        let idx = ((ptr >> 6) as usize) & 127;
+        cache[idx].get() == ptr
+    });
+    if hit {
+        return true;
+    }
+    let ok = stub_sites().read().unwrap().contains(&ptr);
+    if ok {
+        STUB_SITE_TLS_CACHE.with(|cache| {
+            let idx = ((ptr >> 6) as usize) & 127;
+            cache[idx].set(ptr);
+        });
+    }
+    ok
 }
 
 /// Registers `info` in the leaked-site table and returns its stable
@@ -171,6 +200,8 @@ pub fn stub_site_ptr(info: Option<&super::c1_GraphBuilder::SiteInfo>) -> u64 {
         name_len: info.name.len(),
         desc: leak_bytes(info.desc.as_bytes()),
         desc_len: info.desc.len(),
+        cached_field_index: std::sync::atomic::AtomicI32::new(-1),
+        cached_klass_ptr: std::sync::atomic::AtomicUsize::new(0),
     }));
     let ptr = site as *const StubSite as u64;
     register_stub_site(ptr);

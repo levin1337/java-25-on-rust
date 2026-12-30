@@ -269,6 +269,9 @@ pub fn register(loader: &ClassLoader<'_>, handle: usize) -> io::Result<u64> {
         .java_threads
         .borrow_mut()
         .insert(handle, JavaThreadInfo::new(tid));
+    if let Ok(mut tids) = loader.thread_tids.lock() {
+        tids.insert(handle, tid);
+    }
     loader
         .gc_extra_roots
         .borrow_mut()
@@ -402,6 +405,9 @@ pub fn finish(loader: &ClassLoader<'_>, handle: usize) {
             info.waiting_on = None;
             info.notified = false;
         }
+    }
+    if let Ok(mut tids) = loader.thread_tids.lock() {
+        tids.remove(&handle);
     }
     let eetop = {
         let objects = loader.borrow_objects();
@@ -602,6 +608,8 @@ fn park_os(tid: u64, deadline: Option<Instant>) -> io::Result<()> {
         eprintln!("[block] park_os tid={tid} deadline={deadline:?} site={site}");
     }
     let mut permits = PARK_STATE.lock();
+    let mut stuck_reported = false;
+    let parked_at = Instant::now();
     loop {
         if permits.get(&tid).copied().unwrap_or(false) {
             permits.insert(tid, false);
@@ -609,6 +617,22 @@ fn park_os(tid: u64, deadline: Option<Instant>) -> io::Result<()> {
                 eprintln!("[block] park-return tid={tid}");
             }
             return Ok(());
+        }
+        // Surface parks that never get unparked: after 10s report once,
+        // then every 30s — the permit re-check above already makes
+        // lost wakeups self-healing, so a persistent park means the
+        // unparker is itself wedged.
+        if std::env::var_os("JVM25_BLOCKTRACE").is_some()
+            && (!stuck_reported && parked_at.elapsed() > Duration::from_secs(10)
+                || parked_at.elapsed() > Duration::from_secs(40))
+        {
+            let mut frames: Vec<String> = Vec::new();
+            crate::share::interpreter::bytecodeInterpreter::for_each_active_frame(&mut |f| {
+                frames.push(f.site().to_string());
+            });
+            let site = frames.join(" <- ");
+            eprintln!("[block] park-stuck tid={tid} waited={:?} site={site}", parked_at.elapsed());
+            stuck_reported = true;
         }
         match deadline {
             Some(d) => {
@@ -635,17 +659,25 @@ pub fn unpark(loader: &ClassLoader<'_>, value: Value<'_>) -> io::Result<()> {
         return Ok(());
     };
     // Resolve the scheduler id: registered threads key by object handle;
-    // the primordial thread unparks under `main_tid()`.
-    let tid = {
-        loader
-            .java_threads
-            .borrow()
-            .get(&handle)
-            .map(|info| info.tid)
-    }
-    .or_else(|| {
-        (*loader.current_thread_object_handle().borrow() == Some(handle)).then(main_tid)
-    });
+    // the primordial thread unparks under `main_tid()`. The `thread_tids`
+    // mirror is consulted first — it is a plain mutex that is never held
+    // across blocking work, so `unpark` cannot stall behind `java_threads`
+    // Share-borrow contention and silently lose the wakeup.
+    let tid = loader
+        .thread_tids
+        .lock()
+        .ok()
+        .and_then(|tids| tids.get(&handle).copied())
+        .or_else(|| {
+            loader
+                .java_threads
+                .borrow()
+                .get(&handle)
+                .map(|info| info.tid)
+        })
+        .or_else(|| {
+            (*loader.current_thread_object_handle().borrow() == Some(handle)).then(main_tid)
+        });
     if let Some(tid) = tid {
         if std::env::var_os("JVM25_BLOCKTRACE").is_some() {
             eprintln!("[block] unpark tid={tid} handle={handle}");

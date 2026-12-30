@@ -38,7 +38,7 @@ use super::runtime::{self, decode_ref, encode_ref};
 use crate::share::c1::asm::codeBuffer::CodeBuffer;
 use crate::share::c1::c1_LIR::{RuntimeStub, StubSite};
 use crate::share::classfile::classFileParser::Constant;
-use crate::share::classfile::classLoader::{CallSiteKey, ClassLoader};
+use crate::share::classfile::classLoader::{CallSiteKey, ClassLoader, FieldResolution, FieldSiteKey};
 use crate::share::classfile::systemDictionary::SystemDictionary;
 use crate::share::interpreter::bytecodeInterpreter::{self, Value};
 use crate::share::interpreter::linkResolver::LinkResolver;
@@ -81,8 +81,30 @@ pub struct ExecutableMeta {
 
 static EXEC_META: OnceLock<Mutex<BTreeMap<usize, ExecutableMeta>>> = OnceLock::new();
 
+thread_local! {
+    static EXEC_META_CACHE: [std::cell::Cell<Option<(usize, ExecutableMeta)>>; 64] =
+        const { [const { std::cell::Cell::new(None) }; 64] };
+}
+
 fn exec_meta() -> &'static Mutex<BTreeMap<usize, ExecutableMeta>> {
     EXEC_META.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn executable_meta(addr: usize) -> Option<ExecutableMeta> {
+    EXEC_META_CACHE.with(|cache| {
+        let index = (addr >> 16) & (cache.len() - 1);
+        let slot = &cache[index];
+        if let Some((cached_addr, meta)) = slot.get()
+            && cached_addr == addr
+        {
+            return Some(meta);
+        }
+        let meta = exec_meta().lock().unwrap().get(&addr).copied()?;
+        // The executable arena owns this buffer for the process lifetime.
+        // Once published, its address and metadata cannot be reused.
+        slot.set(Some((addr, meta)));
+        Some(meta)
+    })
 }
 
 /// Publishes `code` with explicit frame metadata and registers `meta`
@@ -103,22 +125,12 @@ pub fn publish_executable_meta(code: &[u8], reserve: usize, meta: ExecutableMeta
 /// (0 for unknown addresses — conservative rooting then scans
 /// nothing, matching the previous primitive-only behaviour).
 pub fn frame_qwords_for(addr: usize) -> usize {
-    exec_meta()
-        .lock()
-        .unwrap()
-        .get(&addr)
-        .map(|m| m.frame_qwords)
-        .unwrap_or(0)
+    executable_meta(addr).map_or(0, |meta| meta.frame_qwords)
 }
 
 /// Epilogue offset registered for the nmethod at `addr` (0 = none).
 pub fn epilogue_off_for(addr: usize) -> u32 {
-    exec_meta()
-        .lock()
-        .unwrap()
-        .get(&addr)
-        .map(|m| m.epilogue_off)
-        .unwrap_or(0)
+    executable_meta(addr).map_or(0, |meta| meta.epilogue_off)
 }
 
 /// Scans emitted code for the C2 epilogue shape
@@ -238,9 +250,29 @@ pub struct FrameRoots {
     key: usize,
 }
 
+thread_local! {
+    // Checked-out buffers stay registered as roots until their guards drop.
+    // Keep at most one spare per thread for successive runtime stubs.
+    static ROOT_BUFFER: std::cell::RefCell<Vec<Value<'static>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn recycle_root_buffer(mut values: Vec<Value<'static>>) {
+    if values.capacity() <= 1024 {
+        values.clear();
+        let _ = ROOT_BUFFER.try_with(|buffer| {
+            let mut buffer = buffer.borrow_mut();
+            if values.capacity() > buffer.capacity() {
+                *buffer = values;
+            }
+        });
+    }
+}
+
 impl FrameRoots {
     fn register(loader: &Arc<ClassLoader<'static>>, values: Vec<Value<'static>>) -> Option<Self> {
         if values.is_empty() {
+            recycle_root_buffer(values);
             return None;
         }
         let key = values.as_ptr() as usize;
@@ -255,7 +287,9 @@ impl FrameRoots {
 impl Drop for FrameRoots {
     fn drop(&mut self) {
         let values = self.loader.jitFrameRoots.lock().remove(&self.key);
-        drop(values);
+        if let Some(values) = values {
+            recycle_root_buffer(values);
+        }
     }
 }
 
@@ -268,13 +302,12 @@ fn frame_roots(loader: &Arc<ClassLoader<'static>>, frame: u64) -> Option<FrameRo
     if frame == 0 || qwords == 0 {
         return None;
     }
-    let roots = (0..qwords)
-        .filter_map(|i| {
-            let addr = frame.wrapping_sub(8 + (i as u64) * 8);
-            let raw = unsafe { (addr as *const u64).read_unaligned() };
-            runtime::frameRoot(raw)
-        })
-        .collect();
+    let mut roots = ROOT_BUFFER.with(|buffer| std::mem::take(&mut *buffer.borrow_mut()));
+    roots.extend((0..qwords).filter_map(|i| {
+        let addr = frame.wrapping_sub(8 + (i as u64) * 8);
+        let raw = unsafe { (addr as *const u64).read_unaligned() };
+        runtime::frameRoot(raw)
+    }));
     FrameRoots::register(loader, roots)
 }
 
@@ -476,9 +509,15 @@ unsafe extern "C" fn h_safepoint_poll(_a: u64, _b: u64, _c: u64, _d: u64, frame:
             false
         }
     });
-    if fire {
+    if fire && heap::is_gc_pending() {
         let _roots = threading::jvm_loader().and_then(|loader| frame_roots(&loader, frame));
         heap::safepoint();
+    }
+    // Compiled-to-compiled calls bypass the interpreter's SOE guard; the
+    // loop-header poll is the only periodic native-stack checkpoint JIT
+    // code reaches, so enforce the limit here as well.
+    if threading::stack_near_overflow() {
+        return throw_java(b"java/lang/StackOverflowError", None);
     }
     0
 }
@@ -613,8 +652,8 @@ fn instanceFieldAccess(obj: u64, sitePtr: u64, stored: Option<u64>, frame: u64) 
     let Some(loader) = loader_or_deopt() else {
         return 0;
     };
-    let _roots = frame_roots(&loader, frame);
     if obj == 0 {
+        let _roots = frame_roots(&loader, frame);
         if std::env::var_os("JVM25_FIELD_DEBUG").is_some()
             && let Some((o, n, d)) = site_slices(sitePtr)
         {
@@ -667,39 +706,134 @@ fn instanceFieldAccess(obj: u64, sitePtr: u64, stored: Option<u64>, frame: u64) 
         return throw_java(b"java/lang/NullPointerException", None);
     }
     let Value::Object(handle) = decode_ref(obj) else {
+        let _roots = frame_roots(&loader, frame);
         return throw_java(
             b"java/lang/IncompatibleClassChangeError",
             Some("Expected object field receiver"),
         );
     };
-    let Some((owner, name, descriptor)) = site_slices(sitePtr) else {
+    if sitePtr == 0 || !crate::share::c1::c1_LIR::is_stub_site(sitePtr) {
         return deopt();
+    }
+    let site = unsafe { &*(sitePtr as *const StubSite) };
+    let (owner, name, descriptor) = unsafe { site.as_slices() };
+
+    // Fast inline-cached field slot index (avoids HashMap + Arc::clone on every getfield/putfield).
+    let cached_idx = site.cached_field_index.load(std::sync::atomic::Ordering::Relaxed);
+    let index = if cached_idx >= 0 {
+        cached_idx as usize
+    } else {
+        let key = FieldSiteKey::new(10, owner, name, descriptor);
+        let cached_field = loader.field_cache.borrow().get(&key).cloned();
+        let resolved = match cached_field {
+            Some(FieldResolution::Instance(_, index)) => Some(index),
+            _ => {
+                let _roots = frame_roots(&loader, frame);
+                loader.load(owner).ok().and_then(|ownerKlass| {
+                    ownerKlass.instanceField(name, descriptor).ok().map(|index| {
+                        loader.field_cache.borrow_mut().insert(
+                            key,
+                            FieldResolution::Instance(std::sync::Arc::clone(&ownerKlass), index),
+                        );
+                        index
+                    })
+                })
+            }
+        };
+        let Some(index) = resolved else {
+            return deopt();
+        };
+        if index <= i32::MAX as usize {
+            site.cached_field_index
+                .store(index as i32, std::sync::atomic::Ordering::Relaxed);
+        }
+        index
     };
-    let value = {
+
+    let cached_klass = site.cached_klass_ptr.load(std::sync::atomic::Ordering::Relaxed);
+
+    if let Some(raw) = stored {
         let mut objects = loader.borrow_objects_mut();
         let Some(object) = objects.get_mut(handle) else {
             return deopt();
         };
-        let Some(ownerKlass) = SystemDictionary::findSuperclass(&object.klass, owner) else {
-            drop(objects);
-            return throw_java(
-                b"java/lang/IncompatibleClassChangeError",
-                Some("Field receiver class mismatch"),
-            );
-        };
-        let Ok(index) = ownerKlass.instanceField(name, descriptor) else {
-            return deopt();
-        };
+        let klass_ptr = Arc::as_ptr(&object.klass) as usize;
+        if klass_ptr != cached_klass {
+            let okey = (owner.as_ptr() as usize, owner.len());
+            let memo_hit = object.klass.subclass_memo.borrow().get(&okey).copied();
+            let receiver_ok = match memo_hit {
+                Some(v) => v,
+                None => {
+                    let v = SystemDictionary::is_subclass_of(&object.klass, owner);
+                    object.klass.subclass_memo.borrow_mut().insert(okey, v);
+                    v
+                }
+            };
+            if !receiver_ok {
+                drop(objects);
+                let _roots = frame_roots(&loader, frame);
+                return throw_java(
+                    b"java/lang/IncompatibleClassChangeError",
+                    Some("Field receiver class mismatch"),
+                );
+            }
+            site.cached_klass_ptr
+                .store(klass_ptr, std::sync::atomic::Ordering::Relaxed);
+        }
         let Some(field) = object.fields.get_mut(index) else {
             return deopt();
         };
-        if let Some(raw) = stored {
-            *field = raw_to_field_value(raw, descriptor);
-            return 0;
+        *field = raw_to_field_value(raw, descriptor);
+        return 0;
+    }
+
+    // Read path (`getfield`): take shared read lock instead of exclusive write lock!
+    let value = {
+        let objects = loader.borrow_objects();
+        let Some(object) = objects.get(handle) else {
+            return deopt();
+        };
+        let klass_ptr = Arc::as_ptr(&object.klass) as usize;
+        if klass_ptr != cached_klass {
+            let okey = (owner.as_ptr() as usize, owner.len());
+            let memo_hit = object.klass.subclass_memo.borrow().get(&okey).copied();
+            let receiver_ok = match memo_hit {
+                Some(v) => v,
+                None => {
+                    let v = SystemDictionary::is_subclass_of(&object.klass, owner);
+                    object.klass.subclass_memo.borrow_mut().insert(okey, v);
+                    v
+                }
+            };
+            if !receiver_ok {
+                drop(objects);
+                let _roots = frame_roots(&loader, frame);
+                return throw_java(
+                    b"java/lang/IncompatibleClassChangeError",
+                    Some("Field receiver class mismatch"),
+                );
+            }
+            site.cached_klass_ptr
+                .store(klass_ptr, std::sync::atomic::Ordering::Relaxed);
         }
+        let Some(field) = object.fields.get(index) else {
+            return deopt();
+        };
         *field
     };
-    heap_value_to_raw(&loader, &value).unwrap_or_else(deopt)
+    match value {
+        Value::Int(v) => v as u32 as u64,
+        Value::Long(v) => v as u64,
+        Value::Float(f) => f.to_bits() as u64,
+        Value::Double(d) => d.to_bits(),
+        _ => {
+            if let Some(raw) = encode_ref(&value) {
+                return raw;
+            }
+            let _roots = frame_roots(&loader, frame);
+            heap_value_to_raw(&loader, &value).unwrap_or_else(deopt)
+        }
+    }
 }
 
 /// Shared resolution for `getstatic`/`putstatic`: arg0 is the
@@ -723,16 +857,30 @@ unsafe fn static_field_access(
     {
         return v as u32 as u64;
     }
-    let target = match loader
-        .load(owner)
-        .and_then(|klass| klass.staticFieldOwner(name, descriptor))
-    {
-        Ok(target) => target,
-        Err(_) => return deopt(),
+    // Same site-cache treatment as `instanceFieldAccess`: resolve
+    // owner+index once per callsite instead of `load` + `staticFieldOwner`
+    // + `staticField` on every access.
+    let key = FieldSiteKey::new(11, owner, name, descriptor);
+    let cached_field = loader.field_cache.borrow().get(&key).cloned();
+    let resolved = match cached_field {
+        Some(FieldResolution::Static(target, index)) => Some((target, index)),
+        _ => loader.load(owner).ok().and_then(|klass| {
+            klass.staticFieldOwner(name, descriptor).ok().and_then(|target| {
+                target.staticFieldIndex(name, descriptor).ok().map(|index| {
+                    loader.field_cache.borrow_mut().insert(
+                        key,
+                        FieldResolution::Static(std::sync::Arc::clone(&target), index),
+                    );
+                    (target, index)
+                })
+            })
+        }),
     };
-    let field_cell = match target.staticField(name, descriptor) {
-        Ok(cell) => cell,
-        Err(_) => return deopt(),
+    let Some((target, index)) = resolved else {
+        return deopt();
+    };
+    let Some(field_cell) = target.static_fields.get(index) else {
+        return deopt();
     };
     let failed = initialize_or_fail(loader, &target);
     if failed != 0 {
@@ -878,35 +1026,36 @@ unsafe extern "C" fn h_multianew_array(_a: u64, _b: u64, _c: u64, _d: u64, _f: u
 /// class.  Null passes through unchanged; `referenceAssignable`
 /// decides compatibility exactly like the interpreter.
 unsafe extern "C" fn h_check_cast(value: u64, site_ptr: u64, _c: u64, _d: u64, frame: u64) -> u64 {
-    let Some(loader) = loader_or_deopt() else { return 0 };
-    let _roots = frame_roots(&loader, frame);
     if value == 0 {
         return 0;
     }
+    let Some(loader) = loader_or_deopt() else { return 0 };
     let Some((target, _name, _desc)) = site_slices(site_ptr) else {
         return deopt();
     };
     let v = decode_ref(value);
     match loader.referenceAssignable(v, target) {
         Ok(true) => value,
-        Ok(false) => throw_java(
-            b"java/lang/ClassCastException",
-            Some(&format!(
-                "cannot cast to {}",
-                String::from_utf8_lossy(target).replace('/', ".")
-            )),
-        ),
+        Ok(false) => {
+            let _roots = frame_roots(&loader, frame);
+            throw_java(
+                b"java/lang/ClassCastException",
+                Some(&format!(
+                    "cannot cast to {}",
+                    String::from_utf8_lossy(target).replace('/', ".")
+                )),
+            )
+        }
         Err(_) => deopt(),
     }
 }
 
 /// `instanceof`: arg0 tagged value, arg1 `StubSite`; returns 0/1.
-unsafe extern "C" fn h_instance_of(value: u64, site_ptr: u64, _c: u64, _d: u64, frame: u64) -> u64 {
-    let Some(loader) = loader_or_deopt() else { return 0 };
-    let _roots = frame_roots(&loader, frame);
+unsafe extern "C" fn h_instance_of(value: u64, site_ptr: u64, _c: u64, _d: u64, _frame: u64) -> u64 {
     if value == 0 {
         return 0;
     }
+    let Some(loader) = loader_or_deopt() else { return 0 };
     let Some((target, _name, _desc)) = site_slices(site_ptr) else {
         return deopt();
     };
@@ -1068,11 +1217,8 @@ unsafe extern "C" fn h_rethrow_exc(value: u64, _b: u64, _c: u64, _d: u64, frame:
 /// `arraylength`: arg0 tagged array reference.
 unsafe extern "C" fn h_array_length(array: u64, _b: u64, _c: u64, _d: u64, frame: u64) -> u64 {
     let Some(loader) = loader_or_deopt() else { return 0 };
-    let _roots = frame_roots(&loader, frame);
-    if std::env::var_os("JVM25_JIT_STUB").is_some() {
-        eprintln!("[stub] array_length raw={:016x} frame={:016x}", array, frame);
-    }
     if array == 0 {
+        let _roots = frame_roots(&loader, frame);
         return throw_java(b"java/lang/NullPointerException", None);
     }
     match decode_ref(array) {
@@ -1090,18 +1236,26 @@ unsafe extern "C" fn h_array_length(array: u64, _b: u64, _c: u64, _d: u64, frame
                 None => deopt(),
             }
         }
-        _ => throw_java(
-            b"java/lang/IncompatibleClassChangeError",
-            Some("arraylength on non-array"),
-        ),
+        _ => {
+            let _roots = frame_roots(&loader, frame);
+            throw_java(
+                b"java/lang/IncompatibleClassChangeError",
+                Some("arraylength on non-array"),
+            )
+        }
     }
 }
 
 fn index_out_of_bounds() -> u64 {
-    if std::env::var_os("JVM25_JIT_OOB").is_some() {
+    if trace_array_bounds() {
         eprintln!("[oob] index_out_of_bounds");
     }
     throw_java(b"java/lang/ArrayIndexOutOfBoundsException", None)
+}
+
+fn trace_array_bounds() -> bool {
+    static TRACE_BOUNDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TRACE_BOUNDS.get_or_init(|| std::env::var_os("JVM25_JIT_OOB").is_some())
 }
 
 /// `*aload`: args are (array, index, kind).  kind 12 selects the
@@ -1109,15 +1263,18 @@ fn index_out_of_bounds() -> u64 {
 /// `TypeArrayOop::load` element kind.
 unsafe extern "C" fn h_array_load(array: u64, index: u64, kind: u64, _d: u64, frame: u64) -> u64 {
     let Some(loader) = loader_or_deopt() else { return 0 };
-    let _roots = frame_roots(&loader, frame);
     if array == 0 {
+        let _roots = frame_roots(&loader, frame);
         return throw_java(b"java/lang/NullPointerException", None);
     }
     let idx = index as u32 as i32 as usize;
     if kind == 12 {
         let handle = match decode_ref(array) {
             Value::ObjectArray(handle) => handle,
-            _ => return throw_java(b"java/lang/NullPointerException", None),
+            _ => {
+                let _roots = frame_roots(&loader, frame);
+                return throw_java(b"java/lang/NullPointerException", None);
+            }
         };
         // The borrow must end before any throwing helper runs:
         // `throw_java` materializes the exception through the
@@ -1131,7 +1288,7 @@ unsafe extern "C" fn h_array_load(array: u64, index: u64, kind: u64, _d: u64, fr
             let arrays = loader.obj_arrays.borrow();
             match arrays.get(handle) {
                 Some(a) => {
-                    if std::env::var_os("JVM25_JIT_OOB").is_some() && idx >= a.len() {
+                    if idx >= a.len() && trace_array_bounds() {
                         eprintln!("[objload-oob] idx={idx} len={} frame={frame:#x}", a.len());
                     }
                     match a.get(idx) {
@@ -1143,17 +1300,29 @@ unsafe extern "C" fn h_array_load(array: u64, index: u64, kind: u64, _d: u64, fr
             }
         };
         return match loaded {
-            Load::Value(value) => match heap_value_to_raw(&loader, &value) {
-                Some(raw) => raw,
-                None => deopt(),
-            },
-            Load::Oob => index_out_of_bounds(),
+            Load::Value(value) => {
+                if let Some(raw) = encode_ref(&value) {
+                    return raw;
+                }
+                let _roots = frame_roots(&loader, frame);
+                match heap_value_to_raw(&loader, &value) {
+                    Some(raw) => raw,
+                    None => deopt(),
+                }
+            }
+            Load::Oob => {
+                let _roots = frame_roots(&loader, frame);
+                index_out_of_bounds()
+            }
             Load::Deopt => deopt(),
         };
     }
     let handle = match decode_ref(array) {
         Value::PrimitiveArray(handle) => handle,
-        _ => return throw_java(b"java/lang/NullPointerException", None),
+        _ => {
+            let _roots = frame_roots(&loader, frame);
+            return throw_java(b"java/lang/NullPointerException", None);
+        }
     };
     enum Load {
         Element(Element),
@@ -1165,7 +1334,7 @@ unsafe extern "C" fn h_array_load(array: u64, index: u64, kind: u64, _d: u64, fr
         let Some(a) = arrays.get(handle) else {
             return deopt();
         };
-        if std::env::var_os("JVM25_JIT_OOB").is_some() && idx >= a.len() {
+        if idx >= a.len() && trace_array_bounds() {
             eprintln!("[arrayload-oob] idx={idx} len={} kind={kind} frame={frame:#x}", a.len());
         }
         match a.load(kind as u8, idx) {
@@ -1181,7 +1350,10 @@ unsafe extern "C" fn h_array_load(array: u64, index: u64, kind: u64, _d: u64, fr
             Element::Float(f) => f.to_bits() as u64,
             Element::Double(d) => d.to_bits(),
         },
-        Load::Oob => index_out_of_bounds(),
+        Load::Oob => {
+            let _roots = frame_roots(&loader, frame);
+            index_out_of_bounds()
+        }
         Load::Deopt => deopt(),
     }
 }
@@ -1197,15 +1369,18 @@ unsafe extern "C" fn h_array_store(
     frame: u64,
 ) -> u64 {
     let Some(loader) = loader_or_deopt() else { return 0 };
-    let _roots = frame_roots(&loader, frame);
     if array == 0 {
+        let _roots = frame_roots(&loader, frame);
         return throw_java(b"java/lang/NullPointerException", None);
     }
     let idx = index as u32 as i32 as usize;
     if kind == 12 {
         let handle = match decode_ref(array) {
             Value::ObjectArray(handle) => handle,
-            _ => return throw_java(b"java/lang/NullPointerException", None),
+            _ => {
+                let _roots = frame_roots(&loader, frame);
+                return throw_java(b"java/lang/NullPointerException", None);
+            }
         };
         let stored = decode_ref(value);
         // Borrows end before throwing helpers run: `throw_java`
@@ -1220,7 +1395,7 @@ unsafe extern "C" fn h_array_store(
             let arrays = loader.obj_arrays.borrow();
             match arrays.get(handle) {
                 Some(a) => {
-                    if std::env::var_os("JVM25_JIT_OOB").is_some() && idx >= a.len() {
+                    if idx >= a.len() && trace_array_bounds() {
                         eprintln!("[objstore-oob] idx={idx} len={} frame={frame:#x}", a.len());
                     }
                     match a.get(idx) {
@@ -1233,12 +1408,16 @@ unsafe extern "C" fn h_array_store(
         };
         let component = match probe {
             Probe::Component(component) => component,
-            Probe::Oob => return index_out_of_bounds(),
+            Probe::Oob => {
+                let _roots = frame_roots(&loader, frame);
+                return index_out_of_bounds();
+            }
             Probe::Deopt => return deopt(),
         };
         match loader.referenceAssignable(stored, component) {
             Ok(true) => {}
             Ok(false) => {
+                let _roots = frame_roots(&loader, frame);
                 return throw_java(b"java/lang/ArrayStoreException", None);
             }
             Err(_) => return deopt(),
@@ -1257,7 +1436,10 @@ unsafe extern "C" fn h_array_store(
     }
     let handle = match decode_ref(array) {
         Value::PrimitiveArray(handle) => handle,
-        _ => return throw_java(b"java/lang/NullPointerException", None),
+        _ => {
+            let _roots = frame_roots(&loader, frame);
+            return throw_java(b"java/lang/NullPointerException", None);
+        }
     };
     let element = match kind {
         1 => Element::Long(value as i64),
@@ -1283,7 +1465,10 @@ unsafe extern "C" fn h_array_store(
     };
     match stored {
         Store::Ok => 0,
-        Store::Oob => index_out_of_bounds(),
+        Store::Oob => {
+            let _roots = frame_roots(&loader, frame);
+            index_out_of_bounds()
+        }
         Store::Deopt => deopt(),
     }
 }
@@ -1385,6 +1570,13 @@ unsafe extern "C" fn h_call_method(
     frame: u64,
 ) -> u64 {
     let Some(loader) = loader_or_deopt() else { return 0 };
+    // Every JIT-originated Java call funnels here; compiled callees can
+    // recurse nmethod->stub->nmethod without ever reaching the
+    // interpreter's SOE guard, so enforce the native stack limit at the
+    // call boundary itself.
+    if threading::stack_near_overflow() {
+        return throw_java(b"java/lang/StackOverflowError", None);
+    }
     let _roots = frame_roots(&loader, frame);
     let Some((owner, name, descriptor)) = site_slices(site_ptr) else {
         return deopt();

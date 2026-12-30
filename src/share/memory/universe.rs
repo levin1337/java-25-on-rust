@@ -126,6 +126,14 @@ impl Universe {
             return Err("Heap already initialized");
         }
 
+        // Publish -Xmx so the arena allocator can tighten GC cadence once
+        // the estimated committed footprint approaches the budget (the
+        // slot arenas can never shrink, so early recycling is the only
+        // way to keep peak memory near the live set).
+        if args.heap_size_user_set {
+            crate::share::memory::heap::set_heap_limit_bytes(args.max_heap_size);
+        }
+
         *heap_guard = Some(Self::select_heap(loader, args));
         Ok(())
     }

@@ -7,7 +7,9 @@
  */
 
 pub mod assembler;
+pub mod codeBuffer;
 pub mod code_buffer;
+pub mod macroAssembler;
 pub mod macro_assembler;
 pub mod register;
 pub mod reloc;

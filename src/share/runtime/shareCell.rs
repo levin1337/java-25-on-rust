@@ -92,14 +92,19 @@ impl<T> Share<T> {
 
     #[track_caller]
     fn mark_holder(&self) {
+        let blocking = traceBlocking();
+        let capture_stack = traceShare() && std::any::type_name::<T>().contains("ObjArrayOop");
+        if !blocking && !capture_stack {
+            return;
+        }
         self.holder.store(os_tid(), Ordering::Relaxed);
-        self.acquired_at.store(mono_millis(), Ordering::Relaxed);
-        self.long_hold_reported.store(0, Ordering::Relaxed);
+        if blocking {
+            self.acquired_at.store(mono_millis(), Ordering::Relaxed);
+            self.long_hold_reported.store(0, Ordering::Relaxed);
+        }
         self.holder_site
             .store(std::panic::Location::caller() as *const _ as usize, Ordering::Relaxed);
-        if traceShare()
-            && std::any::type_name::<T>().contains("ObjArrayOop")
-        {
+        if capture_stack {
             let bt = Box::new(std::backtrace::Backtrace::force_capture());
             self.holder_bt.store(Box::into_raw(bt) as usize, Ordering::Relaxed);
         }
@@ -173,13 +178,8 @@ impl<T> Share<T> {
         if guard.borrows.get() < 0 {
             panic!("already mutably borrowed");
         }
-        // Record the holder unconditionally: `mark_holder` only fires on
-        // the 0->1 transition, so a mutex held forever by a thread whose
-        // borrow count never returned to zero would otherwise report
-        // holder=0 and hide the culprit.
-        self.mark_holder();
         if guard.borrows.get() == 0 {
-            // (site tracking only needed once, but harmless to repeat)
+            self.mark_holder();
         }
         guard.borrows.set(guard.borrows.get() + 1);
         // SAFETY: the mutex is held for the guard's lifetime, so no other

@@ -420,7 +420,6 @@ unsafe fn invoke_raw(_args: &CallArgs) -> (u64, u64) {
 ///  - `Some(CompiledResult::Value(v))` — executed normally.
 ///  - `Some(CompiledResult::Thrown(h))` — a Java throwable handle.
 ///  - `Some(CompiledResult::Deoptimize)` — resume in the interpreter.
-static JIT_ATTEMPTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static JIT_OK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static JIT_DEOPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static JIT_THROWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -428,12 +427,16 @@ static JIT_UNSUPPORTED: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 
 pub fn jit_stats() -> (u64, u64, u64, u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
+    let ok = JIT_OK.load(Relaxed);
+    let deopt = JIT_DEOPT.load(Relaxed);
+    let thrown = JIT_THROWN.load(Relaxed);
+    let unsupported = JIT_UNSUPPORTED.load(Relaxed);
     (
-        JIT_ATTEMPTS.load(Relaxed),
-        JIT_OK.load(Relaxed),
-        JIT_DEOPT.load(Relaxed),
-        JIT_THROWN.load(Relaxed),
-        JIT_UNSUPPORTED.load(Relaxed),
+        ok.wrapping_add(deopt).wrapping_add(thrown).wrapping_add(unsupported),
+        ok,
+        deopt,
+        thrown,
+        unsupported,
     )
 }
 
@@ -444,7 +447,6 @@ pub fn try_invoke<'a>(
     arguments: &[Value<'a>],
     depth: usize,
 ) -> Option<CompiledResult<'a>> {
-    JIT_ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let result = try_invoke_inner(addr, descriptor, is_static, arguments, depth);
     use std::sync::atomic::Ordering::Relaxed;
     match &result {
@@ -474,10 +476,16 @@ fn try_invoke_inner<'a>(
     if addr == 0 {
         return None;
     }
-    let trace_unsup = std::env::var_os("JVM25_UNSUP_TRACE").is_some();
+    // JIT->JIT direct calls recurse on the native stack without passing
+    // through `execute`'s StackOverflowError guard; decline compiled
+    // execution near the limit so the interpreter raises SOE instead.
+    if crate::share::runtime::threading::stack_near_overflow() {
+        return None;
+    }
+    static TRACE_UNSUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     macro_rules! unsup {
         ($why:expr) => {{
-            if trace_unsup {
+            if *TRACE_UNSUPPORTED.get_or_init(|| std::env::var_os("JVM25_UNSUP_TRACE").is_some()) {
                 static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40 {
                     eprintln!(

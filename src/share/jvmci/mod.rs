@@ -10,6 +10,7 @@
  * JVMCI errors.
  */
 
+pub mod jniAccessMark;
 pub mod jvmci;
 pub mod jvmciCodeInstaller;
 pub mod jvmciCompiler;
@@ -21,6 +22,9 @@ pub mod jvmciGlobals;
 pub mod jvmciJavaClasses;
 pub mod jvmciObject;
 pub mod jvmciRuntime;
+pub mod jvmci_globals;
 pub mod metadataHandles;
 pub mod vmStructsJvmci;
+pub mod vmStructs_jvmci;
 pub mod vmSymbolsJvmci;
+pub mod vmSymbols_jvmci;

@@ -1,5 +1,17 @@
+pub mod cSpaceCounters;
+pub mod cardTableRS;
 pub mod defNewGeneration;
+pub mod generation;
+pub mod serialArguments;
 pub mod serialBarrierSet;
+pub mod serialBlockOffsetTable;
 pub mod serialCollectedHeap;
+pub mod serialFullGC;
+pub mod serialGcRefProcProxyTask;
 pub mod serialHeap;
+pub mod serialMemoryPools;
+pub mod serialStringDedup;
+pub mod serialVMOperations;
+pub mod serial_globals;
 pub mod tenuredGeneration;
+pub mod vmStructs_serial;

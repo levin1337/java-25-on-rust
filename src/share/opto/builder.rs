@@ -2251,6 +2251,8 @@ pub fn leak_stub_site(site: &SiteInfo) -> u64 {
         name_len: site.name.len(),
         desc: leak_bytes(site.desc.as_bytes()),
         desc_len: site.desc.len(),
+        cached_field_index: std::sync::atomic::AtomicI32::new(-1),
+        cached_klass_ptr: std::sync::atomic::AtomicUsize::new(0),
     }));
     let ptr = leaked as *const crate::share::c1::c1_LIR::StubSite as u64;
     crate::share::c1::c1_LIR::register_stub_site(ptr);

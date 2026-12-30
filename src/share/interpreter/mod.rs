@@ -8,6 +8,7 @@ pub mod bytecodeTracer;
 pub mod bytecodes;
 pub mod bytecodeUtils;
 pub mod genericBootstrap;
+pub mod interp_masm;
 pub mod interpreter;
 pub mod interpreterRuntime;
 pub mod invokeDynamic;

@@ -174,6 +174,15 @@ fn native_declaring_owner_uncached<'a>(
         }
         current = klass.super_klass.clone();
     }
+    // Interfaces have no superclass chain; JVMS 5.4.3.3 still resolves
+    // interface method refs against java.lang.Object's public methods
+    // (e.g. `invokeinterface ProtocolFamily.hashCode` -> Object.hashCode).
+    // Mirror that fallback so the native dispatch sees the declaring owner.
+    if let Ok(object) = loader.load(b"java/lang/Object")
+        && declares(&object)
+    {
+        return (true, Some(b"java/lang/Object".to_vec()));
+    }
     (true, None)
 }
 
@@ -968,6 +977,39 @@ fn invokeInstanceInner<'a>(
                     })
                 }
                 _ => None,
+            };
+            // The GC skips marking `referent`, so the field can still hold a
+            // handle whose slot was swept (and possibly reused) when
+            // `process_references` could not take the object-store borrow.
+            // `*_live` is the post-sweep liveness oracle: a cleared bit means
+            // the referent is gone and `get()` must observe null, exactly
+            // like a processed weak reference.
+            let value = match value {
+                Some(Value::Object(h)) => {
+                    let live = loader.objects_live.borrow();
+                    if live.get(h).copied().unwrap_or(true) {
+                        Some(Value::Object(h))
+                    } else {
+                        None
+                    }
+                }
+                Some(Value::ObjectArray(h)) => {
+                    let live = loader.obj_arrays_live.borrow();
+                    if live.get(h).copied().unwrap_or(true) {
+                        Some(Value::ObjectArray(h))
+                    } else {
+                        None
+                    }
+                }
+                Some(Value::PrimitiveArray(h)) => {
+                    let live = loader.arrays_live.borrow();
+                    if live.get(h).copied().unwrap_or(true) {
+                        Some(Value::PrimitiveArray(h))
+                    } else {
+                        None
+                    }
+                }
+                other => other,
             };
             Some(value.unwrap_or(Value::Null))
         }

@@ -7,10 +7,22 @@
  * instruction-selection port.
  */
 
+pub mod adlArena;
+pub mod adlc;
+pub mod adlparse;
+pub mod archDesc;
+pub mod dfa;
+pub mod dict2;
 pub mod filebuff;
+pub mod forms;
+pub mod formsopt;
+pub mod formssel;
 pub mod inspect;
+pub mod main;
 pub mod model;
 pub mod opcodes;
+pub mod output_c;
+pub mod output_h;
 pub mod parser;
 pub mod spec;
 

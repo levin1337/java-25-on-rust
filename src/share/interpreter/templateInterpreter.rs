@@ -43,8 +43,9 @@ impl EntryPoint {
         }
     }
 
-    /// `EntryPoint(b,z,c,s,a,i,l,f,d,v)`: per-state entries where
-    /// boolean/byte/char/short share the int entry.
+    /// `EntryPoint(b,z,c,s,a,i,l,f,d,v)`: per-state entries matching
+    /// `tos_state_index` order (`btos=0, ztos=1, ctos=2, stos=3, itos=4,
+    /// ltos=5, ftos=6, dtos=7, atos=8, vtos=9`).
     pub fn new(
         b: usize,
         z: usize,
@@ -58,7 +59,7 @@ impl EntryPoint {
         v: usize,
     ) -> Self {
         Self {
-            entry: [b, z, c, s, a, i, l, f, d, v],
+            entry: [b, z, c, s, i, l, f, d, a, v],
         }
     }
 

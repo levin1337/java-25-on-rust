@@ -405,6 +405,12 @@ static GC_CV: Condvar = Condvar::new();
 /// overwhelmingly common no-collection path.
 static GC_PENDING: AtomicBool = AtomicBool::new(false);
 
+/// Lock-free check whether a stop-the-world GC safepoint has been requested.
+#[inline]
+pub fn is_gc_pending() -> bool {
+    GC_PENDING.load(Ordering::Relaxed)
+}
+
 // Service threads that never execute Java (compiler threads, the
 // attach listener, the dump watchdog) must not join the stop-the-world
 // registry: they only get an entry when a contended `Share` borrow
@@ -443,6 +449,89 @@ static LAST_SWEEP_TOTAL: AtomicUsize = AtomicUsize::new(0);
 /// so large heaps don't pay an O(heap) mark-sweep every 64K allocations.
 const SWEEP_THRESHOLD_FLOOR: usize = 1 << 16;
 const SWEEP_GROWTH_DIVISOR: usize = 4;
+
+/// Total arena slots ever pushed (the three arena `Vec`s only grow;
+/// dead slots are recycled through the free lists, so this equals the
+/// current committed slot count).  Incremented by
+/// `ClassLoader::allocateInArena`.
+static ARENA_SLOTS: AtomicUsize = AtomicUsize::new(0);
+
+/// `-Xmx` in bytes; 0 = not yet resolved.  `Universe::initialize_heap`
+/// publishes it explicitly; otherwise the first `heap_over_limit` call
+/// lazily scans the process arguments (the interpreter path never runs
+/// `Arguments::parse`, so `-Xmx4G` on the command line would otherwise
+/// be ignored).
+static HEAP_LIMIT_BYTES: AtomicUsize = AtomicUsize::new(0);
+static HEAP_LIMIT_RESOLVED: AtomicBool = AtomicBool::new(false);
+
+/// Called on every arena push.
+pub fn note_arena_slot() {
+    ARENA_SLOTS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Publishes the configured maximum heap size (`-Xmx`).
+pub fn set_heap_limit_bytes(bytes: usize) {
+    HEAP_LIMIT_BYTES.store(bytes, Ordering::Relaxed);
+    HEAP_LIMIT_RESOLVED.store(true, Ordering::Relaxed);
+}
+
+/// `-Xmx`/`XX:MaxHeapSize` value in bytes, parsed lazily from
+/// `std::env::args` (`16m`, `4g`, plain bytes).
+fn heap_limit_bytes() -> usize {
+    if !HEAP_LIMIT_RESOLVED.swap(true, Ordering::Relaxed) {
+        let mut limit = 0usize;
+        let mut args = std::env::args().skip(1);
+        while let Some(arg) = args.next() {
+            let value = if let Some(v) = arg.strip_prefix("-Xmx") {
+                Some(v.to_string())
+            } else if let Some(v) = arg.strip_prefix("-XX:MaxHeapSize=") {
+                Some(v.to_string())
+            } else {
+                None
+            };
+            if let Some(v) = value
+                && let Some(bytes) = parse_heap_size(&v)
+            {
+                limit = bytes;
+            }
+        }
+        HEAP_LIMIT_BYTES.store(limit, Ordering::Relaxed);
+    }
+    HEAP_LIMIT_BYTES.load(Ordering::Relaxed)
+}
+
+fn parse_heap_size(text: &str) -> Option<usize> {
+    let (digits, shift) = match text.as_bytes().last()? {
+        b'k' | b'K' => (&text[..text.len() - 1], 10),
+        b'm' | b'M' => (&text[..text.len() - 1], 20),
+        b'g' | b'G' => (&text[..text.len() - 1], 30),
+        _ => (text, 0),
+    };
+    let value = digits.parse::<usize>().ok()?;
+    value.checked_shl(shift)
+}
+
+/// Rough bytes per arena slot (object header + fields Vec + monitor
+/// bookkeeping + array payload amortized).  `JVM25_SLOT_BYTES`
+/// overrides; the value only steers GC cadence, not correctness.
+fn est_slot_bytes() -> usize {
+    static SLOT_BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *SLOT_BYTES.get_or_init(|| {
+        std::env::var("JVM25_SLOT_BYTES")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(256)
+    })
+}
+
+/// True once committed arena slots are estimated to exceed `-Xmx`.
+/// Arenas never shrink (handles are indices), so the only lever left is
+/// collecting more often: free slots get reused instead of pushing the
+/// Vec — and the process — past the memory budget.
+pub fn heap_over_limit() -> bool {
+    let limit = heap_limit_bytes();
+    limit != 0 && ARENA_SLOTS.load(Ordering::Relaxed).saturating_mul(est_slot_bytes()) >= limit
+}
 
 fn entry_mut<'a>(state: &'a mut GcShared, id: ThreadId) -> &'a mut ThreadEntry {
     if let Some(position) = state.threads.iter().position(|entry| entry.id == id) {
@@ -765,7 +854,15 @@ pub fn collect<'a>(loader: &ClassLoader<'a>) -> io::Result<()> {
     // ~25% of the last post-sweep live size (floor 64K slots).  A flat
     // threshold makes bootstrap-scale heaps pay a full mark-sweep every
     // 64K allocations — O(heap) work per O(1) garbage, i.e. quadratic.
-    let margin = SWEEP_THRESHOLD_FLOOR.max(last / SWEEP_GROWTH_DIVISOR);
+    // Once the estimated footprint passes `-Xmx`, tighten the margin to
+    // ~6% so free slots are recycled before the arenas (which can never
+    // shrink) push committed memory past the budget.
+    let over_limit = heap_over_limit();
+    let margin = if over_limit {
+        (1 << 14).max(last / 16)
+    } else {
+        SWEEP_THRESHOLD_FLOOR.max(last / SWEEP_GROWTH_DIVISOR)
+    };
     if total.saturating_sub(last) < margin {
         return Ok(());
     }

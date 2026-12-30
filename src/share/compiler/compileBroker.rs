@@ -575,7 +575,9 @@ impl CompileBroker {
                 return;
             }
             let broker = Self::global();
-            let threads = compiler_thread_count("JVM25_C1_THREADS", 8, 4);
+            // C1 compiles are cheap and gate warmup latency; give it a
+            // larger share of cores than C2 (which is heavier per task).
+            let threads = compiler_thread_count("JVM25_C1_THREADS", 4, 6);
             for _ in 0..threads {
                 let c1: Arc<Mutex<dyn AbstractCompiler>> =
                     Arc::new(Mutex::new(crate::share::c1::c1_Compiler::C1Compiler::new()));
